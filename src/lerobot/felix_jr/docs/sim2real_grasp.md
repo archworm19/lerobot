@@ -833,7 +833,8 @@ idle time first.
 - `probe_real`: the finger check and the axis's tilt as standing numbers.
 
 **After the probe holds up on real frames:** the closed-loop test again with the best head; then the student (the
-probe's features plus proprioception, distilled from the teacher by DAgger, its errors its own); then the robot. Set
+probe's features plus proprioception, distilled from the teacher by DAgger, its errors its own: the papers, the
+design and the experiments D0-D7 in `student_distillation.md`); then the robot. Set
 aside (2026-11-25): the teacher's holding under drifting estimates (a teacher trained with matched noise, or relying
 on the gripper's pose once holding): the student, trained with the probe's errors, should learn it.
 

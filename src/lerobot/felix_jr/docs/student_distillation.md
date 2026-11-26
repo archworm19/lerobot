@@ -1,0 +1,101 @@
+# The student: distilling the teacher onto the wrist camera (plan, 2026-11-26)
+
+The third step of the vision line (`sim2real_grasp.md`, "The vision roadmap"): the privileged teacher
+(`rl_experiments.md`) distilled into a policy that sees what the robot sees: the wrist camera through the frozen
+DINOv2-S and the cylinder heads, plus proprioception. Here: what the papers we follow did, what that means for us, and
+the experiments in order. Nothing below is built yet.
+
+## What the papers did
+
+**OmniReset** ("Emergent Dexterity via Diverse Resets and Large-Scale Reinforcement Learning", arXiv 2603.15789; our
+start pools follow its resets): **offline behavior cloning, no DAgger.**
+
+- 80k teacher rollouts recorded with synchronized images and actions, under heavy visual randomization (920 HDR
+  lightings, 957 textures, the camera's pose and field of view jittered, color jitter, blur, grayscale, noise).
+- The student: an ImageNet ResNet-18 per camera (front, side, wrist; 224 x 224), the last 5 observations, a Gaussian
+  MLP head, end-effector pose deltas at 10 Hz. Deployed on the Gaussian's mean.
+- The loss: **KL to the teacher's action distribution plus a pose-reconstruction term**, which together did best.
+  About 350k iterations, ~2 days on one H200.
+- From 10k to 80k trajectories, the simulator's numbers barely moved, but **the real robot's improved markedly**.
+- DAgger and RL fine-tuning from images are left as future work.
+
+**SGS** ("A Balanced Data Diet: Addressing the Exploration Bottleneck in Mega-Scale RL for Robot Control", arXiv
+2610.12465): SGS itself is the reset sampler, not the distillation.
+
+- The sampler: a fixed set of configurations (32,768 for manipulation), each one's success over its last 100
+  episodes, the next start drawn from a softmax over a Beta-shaped score peaked at a target success (0.5 for
+  manipulation; temperature 2; an epsilon keeps every configuration sampled). Training stays at the frontier of what
+  the policy can do.
+- The teacher: RL on the joints, the last action, a point cloud in the gripper frame (the critic privileged too).
+- The student: side and wrist RGB (a ResNet-18 each), the joints, the end-effector pose, the last action.
+- **Online DAgger**, in their words instead of OmniReset's collect-then-clone: each iteration "collects one step
+  across all environments, updates the student toward the teacher's actions, and discards the data"; 6.67 % of the
+  environments held out for evaluation. Not stated: the loss, and whether the student or a mixture acts (DAgger
+  implies the student).
+- On a UR5e, zero-shot: gear mesh 94 %, rod in hole 61 %, nut and bolt 37.5 %, with the student close to the teacher
+  in simulation (96.4 / 93.4 / 89.1 %): what is lost is lost crossing to the robot.
+
+## Why DAgger matters more for us
+
+The closed-loop test (`sim2real_grasp.md`, "The closed-loop test") gave experiment A's teacher the probe's estimates
+in place of the truth: 96.7 % held at the end fell to 74.6 %. Grasps were as good as with the truth; holds broke
+afterwards: the teacher steers by its object inputs once holding, and the probe's errors drift slowly (step-to-step
+correlation 0.94-0.99), so it straightened a bottle told to lean, or stopped lifting short. Matched noise did the same
+(77.9 %), smoothing did nothing (74.1 %).
+
+So a student cloned from the teacher's own rollouts learns from states where its estimate was never wrong; on its own
+rollouts it drifts into states the data never had. DAgger trains it on its own states, labeled by the teacher, so it
+learns what to do when its view is off: rely on the gripper's pose once holding, not on the drifting estimate.
+
+## The design choices
+
+- **Who acts:** the student, mixed with the teacher at first (with probability beta the teacher's action executes;
+  beta from 1 to 0 over the first iterations). The teacher labels every step from the privileged state.
+- **The loss:** KL to the teacher's Gaussian (or MSE to its mean; the teacher is PPO's Gaussian, delta joint targets),
+  plus the cylinder heads' loss as OmniReset's reconstruction term: the heads keep training on the student's frames.
+- **What the student sees:** the wrist frame through frozen DINO; the cylinder estimate (head prior, refined;
+  `sim2real_grasp.md`, sub-experiments 0-6) or the head's features directly; proprioception (joints, velocities, the
+  gripper's load, the last action). Not the finger contacts (experiment A's teacher does without them).
+- **Memory:** the running mean of the per-frame refinements in the base frame (independent per frame, reset at
+  contact: `sim2real_grasp.md`, "Across frames"), or a short history (OmniReset's 5 frames), or a recurrent state.
+  Without memory, DAgger has to teach the policy to recover from noise a filter would remove.
+- **The information gap:** the teacher knows the pose exactly; the student sometimes cannot (the object half out of
+  view, occluded by the fingers, or a distractor). Imitating a teacher that knows gives averaged, hesitant actions.
+  Two fixes, after a first look: a teacher trained (or fine-tuned) with the probe's error structure on its object
+  inputs (`probe_loop`'s matched noise), so what it does is achievable from what the student knows; or the student
+  fine-tuned by RL with a BC term after DAgger (both papers' future-work direction).
+- **Starts:** our four pools (OmniReset's reset kinds), drawn with SGS's sampler on the student's own success, so
+  distillation spends its steps on the starts it still fails (near misses, poor grips).
+- **Online, not recorded:** the environment, the renderer, DINO, the heads and the student together on the GPU, every
+  frame new (`sim2real_grasp.md`, "Later: training online from the simulator"). A recorded held-out set kept for
+  comparisons, and held-out placements as for the teacher.
+
+## The experiments, in order
+
+Each one's measure is the closed-loop test's table: held at the end, held then lost, never held, on the held-out
+placements, against the teacher with the truth (96.7 %) and with the probe (74.6 %).
+
+- **D0. The online loop:** the environment, renders, DINO, heads and a student stepping together; the teacher's
+  labels per step; throughput against the recorded `probe_data` path. The machinery the rest needs.
+- **D1. Behavior cloning (the baseline):** the student trained on the teacher's rollouts only (beta = 1 throughout:
+  OmniReset's recipe on our recorded data or the online loop). Measures what distribution shift costs us.
+- **D2. DAgger:** beta decaying to 0. The gap from D1 is what distribution shift was costing. Variations: the decay's
+  length; the loss (KL or MSE); the auxiliary heads on or off.
+- **D3. Memory:** no memory, the running mean, a short history, a recurrent state. Expected to matter most for the
+  holds.
+- **D4. The information gap:** the student's failures broken down (out of view, occluded, distractor); if they
+  cluster where the student cannot know, the teacher trained with matched noise and D2 again.
+- **D5. SGS's sampler** over the starts, on the student's success.
+- **D6. Scale:** more distillation steps and looks before more architecture (OmniReset: data bought the real robot's
+  transfer when the simulator's numbers had stopped moving). Distractors (`sim2real_grasp.md`) in by then.
+- **D7. RL fine-tuning of the student** (PPO with a BC term), only if D2-D6 leave a gap to the teacher in simulation.
+- **Then the robot:** the student on the real arm, against the baseline by hand (`wrist_contacts`).
+
+## Open questions
+
+- Is the student's object input the cylinder estimate (interpretable, the filter's natural input, the heads'
+  accuracy measurable on the robot) or the head's features (more information, nothing to check)? D1 can try both.
+- Whether the teacher needs retraining for the information gap at all, or DAgger on the student's states is enough.
+- The left arm: a second student, the same student mirrored, or one trained on both.
+- The robot's ground truth (bottles at measured spots on a printed grid, `sim2real_grasp.md`) for the estimate's
+  bias, which no filter or DAgger removes.
