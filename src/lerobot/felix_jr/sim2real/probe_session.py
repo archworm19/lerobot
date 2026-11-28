@@ -1,0 +1,743 @@
+"""The vision probe on the robot, against ground truth: wrist frames of an object standing on the target sheet.
+
+`docs/sim2real_grasp.md`, "The probe on the robot". Two halves: the session records on the robot (no model runs
+there), and `--evaluate` scores any heads on its frames afterwards, on the Mac: a fixed real test set.
+
+  uv run --extra felix_jr --extra felix_jr_sim --extra pyzmq-dep python -m lerobot.felix_jr.sim2real.probe_session \
+      <name> --object pyri 45 130 [--spots 6] [--sheet-scale 1.0] [--note "lip balm beside it"] [--endpoint ...]
+
+  uv run --extra felix_jr_sim python -m lerobot.felix_jr.sim2real.probe_session --evaluate <name> [<name> ...] \
+      --heads <heads.pt> [--heads ...] --out <dir> [--priors 12]
+
+**The session** (the right arm; every move through one harness, `api.SAFE`). The table's height first. Then per
+spot (`placement.placement_spots`: where the arm reaches the object from the side):
+
+1. **The sheet and the object on it** (`place_object`: the head turns to the spot and shows the object's outline;
+   lay the sheet, its ticks around the outline, and stand the object on the ticks; Enter). The head fits the object
+   (`fit_cylinder`: the prior, as in a pick), and finds the sheet in the same capture (the head's own truth: its
+   calibration against the wrist's).
+2. **The views planned** (`VIEWS`: around the best side grasp's attack point, `grasp_candidates`; the attack pool's
+   kind of misses: 3-12 cm back, a centimeter or two across and up, turned 12-20 deg about the object), each solved
+   and checked as an attack point is (`grasping.view_poses`: reach, joint margins, the wrist camera clear of the
+   table, the arm and its fingertips 1.5 cm clear of the fitted object all along); the whole path in the simulator
+   (`check_collisions`: the arm into itself or the table).
+3. **Run** (`execute`, the jaws open as on an approach; approved whole, then each pose asked before the arm goes
+   there, the steps between them not): at each pose a wrist frame with its joints (`ViewTaker`). Then home.
+4. **Checked at once:** how many frames see the sheet (two markers or more), and how far apart the object's
+   position from each frame's sheet and joints lands (the arm's and the mount's error). Then the next spot.
+
+Saved in `harness/scratch/sessions/<name>/` (gitignored): `placements.pkl` (a record a spot: the object, the head's
+fit and its sheet, each view's `WristView`), `workspace.pkl` (the harness's state). `--assume-estimate`: the spot as
+the head's fit (a rehearsal against the fake robot, whose pictures have no object or sheet).
+
+**The evaluation.** Each frame's truth from the sheet it sees (`target_sheet.detect`, through the frame's own lens):
+the object's cylinder in the camera's frame, then the pinch frame through the camera's calibrated mount, the
+transform the simulator trained with, so the pinch-frame error is the probe's alone. Frames that do not see the sheet
+are counted and left out. Per head:
+
+- **the error** of each parameter (the center along the pinch frame's x, y, z, its distance, the radius, the
+  height, the axis's angle), by the object's distance from the jaws; for the prior heads with each frame's real head
+  fit as the prior, and with `--priors` synthetic ones a spot (`head_prior.HeadErrors` around the truth, one draw a
+  spot for all its frames, as in training);
+- **the gain curve** (`head_prior.gain_curve`): the estimate's error against its prior's, the synthetic priors;
+- **across a spot's frames** (the running mean of the per-frame estimates, in the root frame through each frame's
+  joints): its error (the bias averaging cannot remove) and the frames' spread about it.
+
+And without any head: **the head's fit** against the truth (the real prior's error: what `HeadErrors` should be), and
+**the arm**: the spread of the truth itself across a spot's frames (each frame's sheet through its joints) and the
+head's sheet against the wrists'. Writes `<out>/probe_session.json`, and a sheet a spot (`probe_real.sheet`: the first
+head's estimate red, the truth blue).
+"""
+
+import argparse
+import json
+import pickle  # nosec B403: the session's own records, written here
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from . import target_sheet
+
+SESSIONS = Path(__file__).resolve().parents[1] / "harness" / "scratch" / "sessions"
+ARM = "right"
+SIDE_GRASPS = {"psi": (0.0, 30.0)}
+STAGE_UP_M = (
+    0.06  # the first pose and the last: this far above the attack point (`grasping.plan_pick`'s stage)
+)
+SETTLE_S = 0.5  # after the arm reaches a pose, before its frame (the arm's sway)
+DISTANCE_BINS_M = (0.0, 0.06, 0.09, 0.13, np.inf)
+
+
+@dataclass(frozen=True)
+class View:
+    """A pose to look from, relative to the grasp: `back` along the approach, `across` the jaws, `up`, `yaw_deg`.
+
+    The yaw turns the pose about the vertical through the object's center (from another side). m and deg.
+    """
+
+    back: float
+    across: float = 0.0
+    up: float = 0.0
+    yaw_deg: float = 0.0
+
+
+# far to near, side to side: 16 poses (the attack point is 5 cm back)
+VIEWS: tuple[View, ...] = (
+    View(0.12),
+    View(0.12, yaw_deg=20.0),
+    View(0.12, yaw_deg=-20.0),
+    View(0.08, across=-0.015),
+    View(0.08),
+    View(0.08, across=0.015),
+    View(0.08, up=0.015),
+    View(0.08, up=-0.01),
+    View(0.05, yaw_deg=-12.0),
+    View(0.05, across=-0.01),
+    View(0.05),
+    View(0.05, across=0.01),
+    View(0.05, yaw_deg=12.0),
+    View(0.03, across=0.008),
+    View(0.03),
+    View(0.03, across=-0.008),
+)
+
+
+def view_targets(
+    root_from_grasp: np.ndarray, root_from_attack: np.ndarray, center_root: np.ndarray, views: Sequence[View]
+) -> list[np.ndarray]:
+    """Each view's pinch frame (root, (4, 4)): the grasp's frame moved as `View` says (the approach: attack -> grasp)."""
+    approach = root_from_grasp[:3, 3] - root_from_attack[:3, 3]
+    approach /= np.linalg.norm(approach)
+    across = root_from_grasp[:3, 0]  # (the pinch x: across the jaws)
+    out = []
+    for v in views:
+        frame = root_from_grasp.copy()
+        frame[:3, 3] += -v.back * approach + v.across * across + v.up * np.array([0.0, 0.0, 1.0])
+        a = np.radians(v.yaw_deg)
+        turn = np.array([[np.cos(a), -np.sin(a), 0.0], [np.sin(a), np.cos(a), 0.0], [0.0, 0.0, 1.0]])
+        frame[:3, :3] = turn @ frame[:3, :3]
+        frame[:3, 3] = center_root + turn @ (frame[:3, 3] - center_root)
+        out.append(frame)
+    return out
+
+
+@dataclass(frozen=True)
+class Item:
+    """The object on the sheet: its label, diameter and height (m)."""
+
+    label: str
+    diameter: float
+    height: float
+
+
+@dataclass
+class Placement:
+    """One spot's record (the module docstring)."""
+
+    spot: int
+    xy: tuple[float, float]
+    item: Item
+    sheet_scale: float
+    note: str = ""
+    # the head's fit: bottom center (root), axis, radius, height
+    head_fit: tuple[np.ndarray, np.ndarray, float, float] | None = None
+    root_from_sheet_head: np.ndarray | None = None  # the sheet from the head's capture (None: not seen)
+    labels: list[str] = field(default_factory=list)
+    views: list[Any] = field(default_factory=list)  # `WristView`s, in `labels`' order
+    refused: dict[str, str] = field(default_factory=dict)  # views not planned, why
+    outcome: str = ""
+    time: float = 0.0
+
+
+def view_label(k: int) -> str:
+    """The label of `VIEWS[k]`: v01, v02, ..."""
+    return f"v{k + 1:02d}"
+
+
+class ViewTaker:
+    """`execute(step=True)`'s confirm for a run of views: a wrist frame at each view, each pose asked before going.
+
+    `confirm(label)` comes before every move (`execute.prepare_execution`'s labels: a pose's "<label> [...] cm", the
+    steps between "step N", the jaws' "start: gripper ..."). The move after a view's starts with the arm there: the
+    frame is taken then. A pose is asked; the steps and the jaws are not (the whole run was approved first).
+    """
+
+    def __init__(
+        self,
+        take: Callable[[], Any],
+        labels: Sequence[str],
+        ask: Callable[[str], str] = input,
+        settle_s: float = SETTLE_S,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        """`take()` returns a wrist frame; `labels` are the views'."""
+        self.take, self.labels, self.ask, self.settle_s, self.sleep = take, set(labels), ask, settle_s, sleep
+        self.previous = ""
+        self.frames: list[tuple[str, Any]] = []
+
+    def __call__(self, label: str) -> bool:
+        """Take the frame if the arm is at a view; ask before a pose."""
+        name, self.previous = self.previous.split(" ")[0], label
+        if name in self.labels:
+            self.sleep(self.settle_s)
+            self.frames.append((name, self.take()))
+        pose = label.split(" ")[0]
+        if pose.startswith("step") or pose.startswith("start"):
+            return True
+        return not self.ask(f"  to {pose}? [Y/n] ").strip().lower().startswith("n")
+
+
+# ---- the truth --------------------------------------------------------------------------------------------------
+
+
+def truth_in_camera(camera_from_sheet: np.ndarray, height: float) -> tuple[np.ndarray, np.ndarray]:
+    """The object's center and axis in a camera's frame, from the sheet's pose there (upright on the footprint)."""
+    center = camera_from_sheet[:3, :3] @ np.array([0.0, 0.0, height / 2]) + camera_from_sheet[:3, 3]
+    return center, camera_from_sheet[:3, 2].copy()
+
+
+@dataclass
+class Truth:
+    """A frame's truth: the object in its pinch frame (center, axis) and in the root frame through its joints."""
+
+    center_pinch: np.ndarray
+    axis_pinch: np.ndarray
+    center_root: np.ndarray
+    markers: int
+    rms_px: float
+
+
+def frame_truth(view: Any, item: Item, scale: float) -> Truth | None:
+    """A wrist frame's truth from the sheet it sees (None if it does not)."""
+    cam = view.camera
+    seen = target_sheet.detect(
+        np.asarray(view.color), cam.matrix(), np.asarray(cam.coeffs), cam.model == "fisheye", scale
+    )
+    if seen is None:
+        return None
+    center_cam, axis_cam = truth_in_camera(seen.camera_from_sheet, item.height)
+    pinch_from_camera = view.pinch_from_camera
+    root_from_camera = view.root_from_camera
+    return Truth(
+        pinch_from_camera[:3, :3] @ center_cam + pinch_from_camera[:3, 3],
+        pinch_from_camera[:3, :3] @ axis_cam,
+        root_from_camera[:3, :3] @ center_cam + root_from_camera[:3, 3],
+        seen.markers,
+        seen.rms_px,
+    )
+
+
+def spread_mm(points: np.ndarray) -> float:
+    """The farthest of `points` (N, 3, m) from their mean, mm."""
+    return float(1000 * np.linalg.norm(points - points.mean(axis=0), axis=1).max())
+
+
+def quick_check(placement: Placement) -> str:
+    """What the session prints after a spot: frames that see the sheet, the truth's spread across them, the head's."""
+    truths = [frame_truth(v, placement.item, placement.sheet_scale) for v in placement.views]
+    seen = [t for t in truths if t is not None]
+    text = f"{len(seen)} of {len(truths)} frames see the sheet"
+    if len(seen) >= 2:
+        roots = np.array([t.center_root for t in seen])
+        text += f"; the object through each frame's joints within {spread_mm(roots):.1f} mm of their mean"
+        if placement.head_fit is not None:
+            bottom, axis, _, height = placement.head_fit
+            head = bottom + axis * height / 2
+            text += f"; the head's fit {1000 * np.linalg.norm(head - roots.mean(axis=0)):.0f} mm from it"
+    return text
+
+
+# ---- the session --------------------------------------------------------------------------------------------------
+
+
+def run_placement(
+    h: Any,
+    item: Item,
+    spot: int,
+    xy: tuple[float, float],
+    table_z: float,
+    sheet_scale: float,
+    note: str,
+    max_vel: float,
+    assume_estimate: bool,
+    ask: Callable[[str], str] = input,
+) -> Placement | None:
+    """One spot (the module docstring); its record, or None if the person stopped at the placing."""
+    from lerobot.felix_jr.harness import api, grasping
+    from lerobot.felix_jr.harness.objects import Object
+    from lerobot.felix_jr.harness.primitives import Cylinder, HorizontalPlane
+    from lerobot.felix_jr.harness.wrist import wrist_view
+
+    from .robot_session import fit_marks
+
+    radius = item.diameter / 2
+    record = Placement(spot, xy, item, sheet_scale, note, time=time.time())
+    capture = h.call(
+        "place_object", xy[0], xy[1], item.diameter, item.height, f"spot {spot}: the sheet's ticks"
+    )
+    if capture is None:
+        return None
+    scene = capture.scene
+    k_head = np.array([[scene.fx, 0.0, scene.ppx], [0.0, scene.fy, scene.ppy], [0.0, 0.0, 1.0]])
+    seen = target_sheet.detect(scene.color, k_head, scale=sheet_scale)
+    if seen is not None:
+        record.root_from_sheet_head = capture.x_root_camera @ seen.camera_from_sheet
+    if assume_estimate:
+        target = Object(item.label, {"body": Cylinder.upright(np.array([*xy, table_z]), item.height, radius)})
+        target = h.ws[h.ws.add(target, "assumed", parents=(h.ws.require_id(capture),))]
+    else:
+        view = h.call("full_view", capture)
+        marks = fit_marks(view, xy, radius, item.height, table_z)
+        target = h.call("fit_cylinder", view, marks, "up", item.label, radius)
+    cylinder = target.part()
+    record.head_fit = (
+        np.asarray(cylinder.bottom_root[0]),
+        np.asarray(cylinder.axis_root[0]),
+        float(cylinder.radius[0]),
+        float(cylinder.height[0]),
+    )
+    print("  planning (grasp_candidates: ~1-2 min) ...", flush=True)
+    candidates = h.call("grasp_candidates", target, capture, arms=(ARM,), where=SIDE_GRASPS)
+    if not candidates.candidates:
+        record.outcome = f"no grasp: {json.dumps(candidates.rejected_by_reason())}"
+        return record
+    best = candidates["A"]
+    stage = best.claw.root_from_attack.copy()
+    stage[2, 3] += STAGE_UP_M
+    labels = [view_label(k) for k in range(len(VIEWS))]
+    center = cylinder.bottom_root[0] + cylinder.axis_root[0] * float(cylinder.height[0]) / 2
+    targets = view_targets(best.claw.root_from_pinch, best.claw.root_from_attack, center, VIEWS)
+    poses, record.refused = grasping.view_poses(
+        h.model,
+        best,
+        capture,
+        [stage, *targets, stage],
+        ["stage", *labels, "retreat"],
+        obstacles=[HorizontalPlane(table_z)],
+        keep_clear=[cylinder],
+    )
+    kept = [label for label in poses.labels if label in labels]
+    print(
+        f"  {len(kept)} of {len(VIEWS)} views planned"
+        + (f"; refused: {record.refused}" if record.refused else "")
+    )
+    if poses.labels[0] != "stage" or poses.labels[-1] != "retreat":
+        record.outcome = "the stage or the retreat refused"
+        return record
+    execution = h.call("prepare_execution", poses, {"start": "open"})
+    verdict = h.call("check_collisions", execution, target, table_z=table_z)
+    if verdict.startswith("collides"):
+        print(f"  the simulator sees the arm collide: {verdict}")
+        if not ask("  run it anyway? [y/N] ").strip().lower().startswith("y"):
+            record.outcome = "no-go"
+            return record
+    taker = ViewTaker(lambda: wrist_view(h.model, h.client.wrist_capture(ARM)), kept, ask)
+    previous = h.confirm
+    h.confirm = taker
+    try:
+        h.call("execute", execution, max_vel, step=True)
+        record.outcome = "done"
+    except api.RefusedError:
+        record.outcome = "not run"
+    except RuntimeError as e:
+        record.outcome = f"stopped: {str(e)[:200]}"
+    finally:
+        h.confirm = previous
+    record.labels = [name for name, _ in taker.frames]
+    record.views = [frame for _, frame in taker.frames]
+    print(f"  {record.outcome}; {quick_check(record)}")
+    return record
+
+
+def save(records: Sequence[Placement], path: Path) -> None:
+    """The session's records, all of them (rewritten after every spot)."""
+    path.write_bytes(pickle.dumps(list(records)))
+
+
+def load(name: str, root: Path = SESSIONS) -> list[Placement]:
+    """A session's records."""
+    return pickle.loads((root / name / "placements.pkl").read_bytes())  # nosec B301: our own session's file
+
+
+def record_session(args: argparse.Namespace) -> None:
+    """The session on the robot (the module docstring)."""
+    from lerobot.felix_jr.harness import api, placement
+
+    from .robot_session import check_table
+
+    label, d, height = args.object
+    item = Item(label, float(d) / 1000, float(height) / 1000)
+    folder = SESSIONS / args.name
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "placements.pkl"
+    records = load(args.name) if path.is_file() else []
+    if records and any(r.item != item for r in records):
+        raise SystemExit(f"{path} has another object ({records[0].item}): a new session")
+    answer = input(
+        f"the object: {item.label}, {1000 * item.diameter:.0f} mm across, {1000 * item.height:.0f} mm tall; the sheet "
+        f"printed for it, its bar {100 * args.sheet_scale:.1f} mm. Right? [y/N] "
+    )
+    if not answer.strip().lower().startswith("y"):
+        raise SystemExit(
+            "stopped: --object LABEL DIAMETER_MM HEIGHT_MM, --sheet-scale (the bar's length / 100 mm)"
+        )
+    h = api.Harness(endpoint=args.endpoint)
+    state = folder / "workspace.pkl"
+    if state.is_file():
+        h.restore(pickle.loads(state.read_bytes()))  # nosec B301: this session's own state
+    table = h.call("table_height", h.call("capture"))
+    table_z = check_table(table.h, h.model.floor_z)
+    spots = placement.placement_spots(h.model, item.diameter / 2, item.height, table_z, ARM, n=args.spots)
+    print(f"table at {100 * table_z:.1f} cm; spots: " + "; ".join(f"({x:+.3f}, {y:+.3f})" for x, y in spots))
+    done = {r.spot for r in records if r.outcome == "done"}
+    try:
+        for k, xy in enumerate(spots, start=1):
+            if k in done:
+                continue
+            print(f"\n=== spot {k} of {len(spots)} ===")
+            record = run_placement(
+                h, item, k, xy, table_z, args.sheet_scale, args.note, args.max_vel, args.assume_estimate
+            )
+            state.write_bytes(pickle.dumps(h.state()))
+            if record is None:
+                print("stopped")
+                return
+            records = [r for r in records if r.spot != k] + [record]
+            save(records, path)
+    finally:
+        state.write_bytes(pickle.dumps(h.state()))
+    print(f"\ndone: {path}; score it with --evaluate {args.name}")
+
+
+# ---- the evaluation -----------------------------------------------------------------------------------------------
+
+
+@dataclass
+class Frame:
+    """An evaluated frame: its spot (index into the records), its view, its truth."""
+
+    spot: int
+    label: str
+    view: Any
+    truth: Truth
+
+
+def frames_of(records: Sequence[Placement]) -> tuple[list[Frame], int]:
+    """Every frame that sees the sheet, and how many did not."""
+    out, missed = [], 0
+    for i, r in enumerate(records):
+        for label, view in zip(r.labels, r.views, strict=True):
+            t = frame_truth(view, r.item, r.sheet_scale)
+            if t is None:
+                missed += 1
+            else:
+                out.append(Frame(i, label, view, t))
+    return out, missed
+
+
+def angle_deg(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """The angle between rows of `a` and `b` (N, 3), deg, sign-free (an axis either way)."""
+    a = a / np.linalg.norm(a, axis=1, keepdims=True)
+    b = b / np.linalg.norm(b, axis=1, keepdims=True)
+    return np.degrees(np.arccos(np.clip(np.abs(np.sum(a * b, axis=1)), 0.0, 1.0)))
+
+
+def errors(
+    frames: Sequence[Frame], records: Sequence[Placement], est: Mapping[str, np.ndarray]
+) -> dict[str, np.ndarray]:
+    """Per frame (N,): the center's error along the pinch x, y, z and its distance, the size's and the axis's (mm, deg)."""
+    truth = np.array([f.truth.center_pinch for f in frames])
+    d = 1000 * (np.asarray(est["center"]) - truth)
+    size = np.array([[records[f.spot].item.diameter / 2, records[f.spot].item.height] for f in frames])
+    ds = 1000 * (np.asarray(est["size"]) - size)
+    return {
+        "x": d[:, 0],
+        "y": d[:, 1],
+        "z": d[:, 2],
+        "center": np.linalg.norm(d, axis=1),
+        "radius": ds[:, 0],
+        "height": ds[:, 1],
+        "axis_deg": angle_deg(np.asarray(est["axis"]), np.array([f.truth.axis_pinch for f in frames])),
+    }
+
+
+def summary(err: Mapping[str, np.ndarray], mask: np.ndarray | None = None) -> dict[str, float]:
+    """Medians of the absolute errors (and the radius's and height's signed median), over `mask`."""
+    m = np.ones(len(err["center"]), bool) if mask is None else mask
+    out = {k: float(np.median(np.abs(v[m]))) for k, v in err.items()}
+    out |= {
+        "radius_signed": float(np.median(err["radius"][m])),
+        "height_signed": float(np.median(err["height"][m])),
+    }
+    return {"n": int(m.sum()), **{k: round(v, 2) for k, v in out.items()}}
+
+
+def by_distance(frames: Sequence[Frame], err: Mapping[str, np.ndarray]) -> list[dict[str, Any]]:
+    """`summary` in bins of the object's distance from the jaws (`DISTANCE_BINS_M`)."""
+    distance = np.array([np.linalg.norm(f.truth.center_pinch) for f in frames])
+    out = []
+    for lo, hi in zip(DISTANCE_BINS_M[:-1], DISTANCE_BINS_M[1:], strict=True):
+        m = (distance >= lo) & (distance < hi)
+        if m.any():
+            out.append({"distance_cm": [100 * lo, 100 * hi], **summary(err, m)})
+    return out
+
+
+def across_frames(frames: Sequence[Frame], est: Mapping[str, np.ndarray]) -> dict[str, float]:
+    """The running mean over each spot's frames (root frame): its error, the frames' spread (medians over spots, mm)."""
+    centers = np.asarray(est["center"])
+    biases, spreads = [], []
+    for spot in sorted({f.spot for f in frames}):
+        idx = [i for i, f in enumerate(frames) if f.spot == spot]
+        if len(idx) < 3:
+            continue
+        roots = np.array(
+            [
+                frames[i].view.root_from_pinch[:3, :3] @ centers[i] + frames[i].view.root_from_pinch[:3, 3]
+                for i in idx
+            ]
+        )
+        truth = np.array([frames[i].truth.center_root for i in idx]).mean(axis=0)
+        biases.append(1000 * np.linalg.norm(roots.mean(axis=0) - truth))
+        spreads.append(spread_mm(roots))
+    if not biases:
+        return {}
+    return {
+        "spots": len(biases),
+        "mean_error_mm": float(np.median(biases)),
+        "spread_mm": float(np.median(spreads)),
+    }
+
+
+def head_fit_priors(frames: Sequence[Frame], records: Sequence[Placement]) -> np.ndarray:
+    """Each frame's real head fit as a prior (N, 8: center, axis, radius, height; its pinch frame)."""
+    out = []
+    for f in frames:
+        fit = records[f.spot].head_fit
+        if fit is None:  # (every spot with frames was fitted first: `run_placement`)
+            raise ValueError(f"spot {records[f.spot].spot} has frames but no head fit")
+        bottom, axis, radius, height = fit
+        pinch_from_root = np.linalg.inv(f.view.root_from_pinch)
+        center = bottom + axis * height / 2
+        out.append(
+            np.concatenate(
+                [
+                    pinch_from_root[:3, :3] @ center + pinch_from_root[:3, 3],
+                    pinch_from_root[:3, :3] @ axis,
+                    [radius, height],
+                ]
+            )
+        )
+    return np.array(out)
+
+
+def synthetic_priors(
+    frames: Sequence[Frame], records: Sequence[Placement], draws: int, rng: np.random.Generator
+) -> list[np.ndarray]:
+    """`draws` sets of priors (each (N, 8), pinch frames): `HeadErrors` around the truth, one error a spot a set."""
+    from .head_prior import UP, HeadErrors, episode_errors
+
+    spots = sorted({f.spot for f in frames})
+    table = episode_errors(draws, len(spots), HeadErrors(), rng)
+    mean_size = np.mean([[r.item.diameter / 2, r.item.height] for r in records], axis=0)
+    out = []
+    for k in range(draws):
+        rows = []
+        for f in frames:
+            j = spots.index(f.spot)
+            item = records[f.spot].item
+            weak = bool(table.weak[k, j])
+            radius = mean_size[0] if weak else item.diameter / 2 + table.d_radius[k, j]
+            height = mean_size[1] if weak else item.height + table.d_height[k, j]
+            center = f.truth.center_root + table.offset[k, j]
+            pinch_from_root = np.linalg.inv(f.view.root_from_pinch)
+            rows.append(
+                np.concatenate(
+                    [
+                        pinch_from_root[:3, :3] @ center + pinch_from_root[:3, 3],
+                        pinch_from_root[:3, :3] @ UP,
+                        [max(radius, 0.004), max(height, 0.02)],
+                    ]
+                )
+            )
+        out.append(np.array(rows))
+    return out
+
+
+def prior_estimate(priors: np.ndarray) -> dict[str, np.ndarray]:
+    """Priors as if they were a head's estimates (the prior alone: the reference)."""
+    return {"center": priors[:, :3], "axis": priors[:, 3:6], "size": priors[:, 6:8]}
+
+
+def arm_check(frames: Sequence[Frame], records: Sequence[Placement]) -> dict[str, Any]:
+    """Without any head: the truth's spread across a spot's frames, the head's sheet and fit against the wrists'."""
+    spreads, head_sheet, head_fit = [], [], []
+    for spot in sorted({f.spot for f in frames}):
+        roots = np.array([f.truth.center_root for f in frames if f.spot == spot])
+        r = records[spot]
+        mean = roots.mean(axis=0)
+        if len(roots) >= 2:
+            spreads.append(spread_mm(roots))
+        if r.root_from_sheet_head is not None:
+            head_center = (
+                r.root_from_sheet_head[:3, :3] @ [0.0, 0.0, r.item.height / 2] + r.root_from_sheet_head[:3, 3]
+            )
+            head_sheet.append((1000 * (head_center - mean)).round(1).tolist())
+        if r.head_fit is not None:
+            bottom, axis, radius, height = r.head_fit
+            off = 1000 * (bottom + axis * height / 2 - mean)
+            head_fit.append(
+                {
+                    "xyz_mm": off.round(1).tolist(),
+                    "radius_mm": round(1000 * (radius - r.item.diameter / 2), 1),
+                    "height_mm": round(1000 * (height - r.item.height), 1),
+                }
+            )
+    return {
+        "truth_spread_mm": {"median": float(np.median(spreads)), "max": float(np.max(spreads))}
+        if spreads
+        else None,
+        "head_sheet_minus_wrists_mm": head_sheet,
+        "head_fit_minus_truth": head_fit,
+    }
+
+
+def evaluate(args: argparse.Namespace) -> None:
+    """Score the heads on the sessions' frames (the module docstring)."""
+    import cv2
+
+    from .head_prior import gain_curve
+    from .probe_real import RealFrame, estimate, prepare, sheet
+    from .probe_train import PRIOR_KINDS, dinov2_small, load_heads
+
+    records = [r for name in args.names for r in load(name)]
+    frames, missed = frames_of(records)
+    print(f"{len(frames)} frames see the sheet, {missed} do not")
+    if not frames:
+        raise SystemExit("no frame to score")
+    result: dict[str, Any] = {"frames": len(frames), "missed": missed, "arm": arm_check(frames, records)}
+    real_priors = head_fit_priors(frames, records)
+    real = []
+    for f, p in zip(frames, real_priors, strict=True):
+        rgb, k, cam_from_pinch = prepare(f.view)
+        real.append(
+            RealFrame(
+                ",".join(args.names),
+                f.label,
+                None,
+                ARM,
+                rgb,
+                k,
+                cam_from_pinch,
+                f.view.root_from_pinch,
+                (p[:3], p[3:6], float(p[6]), float(p[7])),
+                str(f.spot),
+                float(f.view.timestamp),
+            )
+        )
+    rng = np.random.default_rng(args.seed)
+    synthetic = synthetic_priors(frames, records, args.priors, rng)
+    prior_err = errors(frames, records, prior_estimate(real_priors))
+    result["the head's fit (the prior alone)"] = {
+        "all": summary(prior_err),
+        "by_distance": by_distance(frames, prior_err),
+    }
+    dino = dinov2_small(args.device, args.hub)
+    out_dir = args.out
+    out_dir.mkdir(parents=True, exist_ok=True)
+    first = True
+    for path in args.heads:
+        heads, specs, scale = load_heads(path, args.device)
+        for name in heads:
+            one, spec = {name: heads[name]}, {name: specs[name]}
+            est = estimate(real, one, spec, scale, dino, args.device, priors=real_priors)[name]
+            err = errors(frames, records, est)
+            row: dict[str, Any] = {
+                "all": summary(err),
+                "by_distance": by_distance(frames, err),
+                "across_frames": across_frames(frames, est),
+            }
+            if specs[name].kind in PRIOR_KINDS:
+                gains, alone = [], []
+                for p in synthetic:
+                    e = errors(
+                        frames, records, estimate(real, one, spec, scale, dino, args.device, priors=p)[name]
+                    )
+                    gains.append(e["center"])
+                    alone.append(errors(frames, records, prior_estimate(p))["center"])
+                row["gain_curve (synthetic priors)"] = gain_curve(
+                    np.concatenate(gains), np.concatenate(alone)
+                )
+            result[f"{path.parent.name}/{name}"] = row
+            print(f"{name}: {row['all']}")
+            if first:  # (a sheet a spot: the estimate red, the truth blue)
+                first = False
+                for spot in sorted({f.spot for f in frames}):
+                    idx = [i for i, f in enumerate(frames) if f.spot == spot]
+                    shown = [real[i] for i in idx]
+                    for i, fr in zip(idx, shown, strict=True):
+                        t = frames[i].truth
+                        fr.head_fit = (
+                            t.center_pinch,
+                            t.axis_pinch,
+                            records[spot].item.diameter / 2,
+                            records[spot].item.height,
+                        )
+                    picture = sheet(
+                        shown, {k: v[idx] for k, v in est.items()}, f"spot {spot}: {name} red, truth blue"
+                    )
+                    cv2.imwrite(str(out_dir / f"spot{spot}.png"), cv2.cvtColor(picture, cv2.COLOR_RGB2BGR))
+    (out_dir / "probe_session.json").write_text(json.dumps(result, indent=1))
+    print(f"wrote {out_dir / 'probe_session.json'}")
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Command line entry point; see the module docstring."""
+    from lerobot.felix_jr.harness import api
+
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "names",
+        nargs="+",
+        help="the session (a folder under harness/scratch/sessions/); several with --evaluate",
+    )
+    parser.add_argument("--object", nargs=3, metavar=("LABEL", "DIAMETER_MM", "HEIGHT_MM"))
+    parser.add_argument("--spots", type=int, default=6)
+    parser.add_argument("--sheet-scale", type=float, default=1.0, help="the printed bar's length / 100 mm")
+    parser.add_argument(
+        "--note", default="", help="what is different about these spots (a distractor, the light)"
+    )
+    parser.add_argument("--endpoint", default=api.ENDPOINT)
+    parser.add_argument("--max-vel", type=float, default=20.0)
+    parser.add_argument(
+        "--assume-estimate", action="store_true", help="the spot as the head's fit (a rehearsal)"
+    )
+    parser.add_argument("--evaluate", action="store_true")
+    parser.add_argument("--heads", type=Path, action="append", default=[])
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--priors", type=int, default=12, help="synthetic priors a spot, for the gain curve")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--hub", type=Path, default=None)
+    parser.add_argument("--device", default="cpu")
+    args = parser.parse_args(argv)
+    if args.evaluate:
+        if not args.heads or args.out is None:
+            parser.error("--evaluate needs --heads and --out")
+        import torch
+
+        if args.device == "cpu" and torch.backends.mps.is_available():
+            args.device = "mps"
+        evaluate(args)
+        return
+    if args.object is None or len(args.names) != 1:
+        parser.error("a session needs one name and --object LABEL DIAMETER_MM HEIGHT_MM")
+    args.name = args.names[0]
+    record_session(args)
+
+
+if __name__ == "__main__":
+    main()

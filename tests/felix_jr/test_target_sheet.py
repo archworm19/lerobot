@@ -1,0 +1,102 @@
+"""The probe session's target sheet: its pose found in a frame that sees it (`sim2real/target_sheet.py`)."""
+
+import cv2
+import numpy as np
+import pytest
+
+from lerobot.felix_jr.sim2real import target_sheet as ts
+
+K = np.array([[420.0, 0.0, 320.0], [0.0, 420.0, 240.0], [0.0, 0.0, 1.0]])
+DPI = 200
+
+
+def look_at(eye, target, up=(0.0, 0.0, 1.0)):
+    """camera_from_sheet for a camera at `eye` (sheet frame, m) looking at `target` (OpenCV: z ahead, y down)."""
+    z = np.asarray(target, float) - eye
+    z /= np.linalg.norm(z)
+    x = np.cross(z, up)
+    x /= np.linalg.norm(x)
+    y = np.cross(z, x)
+    r = np.stack([x, y, z])  # rows: the camera's axes in the sheet's frame
+    pose = np.eye(4)
+    pose[:3, :3], pose[:3, 3] = r, -r @ eye
+    return pose
+
+
+def view(page, camera_from_sheet, scale=1.0):
+    """The page as `K` sees it: page pixels -> the sheet's plane (m) -> the camera, one homography."""
+    ppm = DPI / 25.4 / scale
+    # (a page pixel's center at its index: the page's edge at -0.5)
+    page_to_sheet = np.array(
+        [
+            [1 / ppm / 1000, 0, 0.5 / ppm / 1000 - ts.PAGE_MM[0] / 2000 * scale],
+            [0, -1 / ppm / 1000, ts.PAGE_MM[1] / 2000 * scale - 0.5 / ppm / 1000],
+            [0, 0, 1],
+        ]
+    )
+    rt = camera_from_sheet[:3][:, [0, 1, 3]]
+    homography = K @ rt @ page_to_sheet
+    gray = cv2.warpPerspective(page, homography, (640, 480), flags=cv2.INTER_AREA, borderValue=90)
+    return cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
+
+
+@pytest.fixture(scope="module")
+def page():
+    return ts.render(45.0, "pyri", dpi=DPI)
+
+
+def test_the_layout_keeps_the_middle_clear_and_the_markers_on_the_page():
+    centers = ts.marker_centers_mm()
+    assert len(centers) == 14 and len(np.unique(centers, axis=0)) == 14
+    assert np.min(np.linalg.norm(centers, axis=1)) > 60  # (the object, up to 60 mm across, well inside)
+    corners = 1000 * ts.marker_corners_m()[..., :2]
+    assert np.all(np.abs(corners) <= np.array(ts.PAGE_MM) / 2 - 5)
+
+
+@pytest.mark.parametrize(
+    ("eye", "target"),
+    [
+        ((-0.20, 0.0, 0.10), (0.0, 0.0, 0.03)),  # a side view at the object, the far markers behind it
+        ((-0.14, 0.08, 0.06), (0.0, 0.0, 0.04)),  # nearer, off to one side, lower
+        ((0.05, -0.25, 0.20), (0.0, 0.0, 0.0)),  # from above, the head's way
+    ],
+)
+def test_the_pose_is_found_to_a_millimeter(page, eye, target):
+    truth = look_at(np.array(eye), target)
+    seen = ts.detect(view(page, truth), K)
+    assert seen is not None and seen.markers >= ts.MIN_MARKERS
+    # the footprint's center (the object's bottom) and a point 10 cm up its axis, in the camera's frame
+    points = np.array([[0, 0, 0, 1], [0, 0, 0.1, 1]]).T
+    error = np.linalg.norm((seen.camera_from_sheet @ points - truth @ points)[:3], axis=0)
+    assert error.max() < 1e-3, error
+    assert seen.rms_px < 1.0  # (the corners' sub-pixel noise in a warped render: ~0.6 px)
+
+
+def test_a_print_off_scale_is_read_with_its_scale(page):
+    truth = look_at(np.array([-0.2, 0.0, 0.1]), (0.0, 0.0, 0.03))
+    printed = view(page, truth, scale=0.97)  # (printed "to fit": 3 % small)
+    origin = np.array([0, 0, 0.1, 1])
+    wrong = ts.detect(printed, K)
+    right = ts.detect(printed, K, scale=0.97)
+    assert np.linalg.norm((right.camera_from_sheet @ origin - truth @ origin)[:3]) < 1e-3
+    assert np.linalg.norm((wrong.camera_from_sheet @ origin - truth @ origin)[:3]) > 4e-3
+
+
+def test_no_pose_from_one_marker_or_none(page):
+    blank = np.full((480, 640, 3), 200, np.uint8)
+    assert ts.detect(blank, K) is None
+    one = blank.copy()
+    marker = cv2.aruco.generateImageMarker(ts._dictionary(), 3, 120)
+    one[100:220, 100:220] = marker[..., None]
+    assert ts.detect(one, K) is None
+
+
+def test_the_pdf_is_the_page_s_size(tmp_path, page):
+    from PIL import Image
+
+    path = tmp_path / "sheet.pdf"
+    ts.save_pdf(ts.render(45.0), path)
+    assert path.stat().st_size > 1000
+    # (Pillow's PDF page size is the image's at its resolution: 297 x 210 mm at 300 dpi)
+    img = Image.fromarray(ts.render(45.0))
+    assert abs(img.size[0] / ts.DPI * 25.4 - ts.PAGE_MM[0]) < 0.2

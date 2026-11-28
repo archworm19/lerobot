@@ -758,6 +758,50 @@ estimates in the root frame (farthest from their mean) and the step between cons
   outputs (sub-experiment 10). **The caveat:** a small spread is stable, not shown accurate: a bias common to the
   frames survives averaging; ground truth on the robot (a marker, a measured placement) tells.
 
+### The probe on the robot: ground truth from a target sheet (`sim2real/probe_session.py`, built 2026-11-27)
+
+What the real frames so far could not say: how far the estimates are from the truth, not only how stable. A
+session on the robot with the object standing on a printed **target sheet** (`sim2real/target_sheet.py`: A4
+landscape, 14 ArUco markers around the border, the object's footprint as four short ticks in the middle): every wrist
+frame that sees two markers or more gives the sheet's pose in that camera's own frame, so the object's, with no
+arm model or head calibration in between (the truth's error: the placement on the ticks ~1 mm, the print's scale, which
+is checked, and the corners: on synthetic renders the pose within 1 mm at 15-30 cm). The truth goes to the pinch frame
+through the camera's calibrated mount, the transform the simulator trained with, so the pinch-frame error is the
+probe's alone; the root frame through the joints adds the arm's and the mount's.
+
+**Decided (2026-11-27):** the markers in view (the probe sees them, in the background, never in simulation); if
+they draw the heads' attention, the fallback is a sheet seen only from a registration pose (the arm's error, 2-3 mm,
+then in the truth). Every pose asked before the arm goes there.
+
+**The session** records only (no model on the robot): per spot (`placement_spots`), the sheet and the object placed on
+the head's live outline; the head's fit (the real prior) and the sheet in the same head capture; then 16 views
+(`VIEWS`: 3-12 cm back from the side grasp's attack point, a centimeter or two across and up, turned 12-20 deg about
+the object: the attack pool's kind of misses), each solved and checked as an attack point is
+(`grasping.view_poses`: reach, the joints' margins, the wrist camera 8 cm from the table, the arm and its fingertips
+1.5 cm from the fitted object along every move), the path checked in the simulator, the jaws open as on an approach.
+On the calibrated arm around a rendered cylinder 13-15 of the 16 views pass (the farthest refused for a joint's
+margin, the nearest for the object's clearance). After each spot, at once: how many frames saw the sheet, and how far
+the object lands across them through their joints.
+
+**The evaluation** (`--evaluate`, on the Mac, any `heads.pt`; the session's frames a fixed real test set): each
+parameter's error (the center along the pinch x, y, z, the radius, the height, the axis) by the object's distance;
+the prior heads with the real head fit as their prior and with synthetic priors (`HeadErrors` around the truth, a draw
+a spot) for the real gain curve; the running mean over a spot's frames against the truth (the bias averaging cannot
+remove); without a head, the head's fit against the truth (the real prior: what `HeadErrors` should be) and the
+truth's spread across a spot's frames (the arm and the mount). A sheet a spot: the estimate red, the truth blue.
+
+**The run book:**
+
+1. Print the sheets at 100 % (`target_sheet --diameter-mm D --label L --out ...`; pyri 45 mm and feno 53 mm are in
+   `sim2real/scratch/sheets/`); measure the 100 mm bar: `--sheet-scale` is its length / 100. Measure each object's
+   diameter and height with calipers.
+2. `calibration.joint_collect --check` on the right arm (the wrist mounts drift ~2 deg between sessions:
+   `hardware_risks.md`).
+3. A rehearsal against the fake robot: `server.server --fake`, then the session with `--assume-estimate`.
+4. Per object: `probe_session probe1_pyri --object pyri 45 130 --spots 6 --sheet-scale ...`; a second session for
+   the distractor (`--note "lip balm 3 cm beside"`) and the thin object; ~10 minutes a spot.
+5. `probe_session --evaluate probe1_pyri ... --heads <r2>/heads.pt --out ...`.
+
 **On the robot (the M1, measured 2026-11-22):** DINOv2 ViT-S/14 at 224 px 17 ms on MPS (25 ms CPU), 448 px 98 ms,
 4 frames at 224 px 58 ms; CoTracker3 online 141 ms a frame on MPS; small PointNets (11k-239k parameters, 256 points)
 0.14-0.76 ms. MLX has DINOv2 Base and Large (mlx-image), not Small; nothing for CoTracker.
@@ -784,6 +828,10 @@ sub-experiments: "The cylinder refinement: the plan", below), then distractors, 
 0-5 done (2026-11-26):** it works (real scans' spread 7.3 mm, heights right, the corrections ~1 cm); hard geometry the
 best on real frames, tied in simulation. Sub-experiment 6 done (2026-11-26): three rounds, separate weights (the
 real scans' spread ~5 mm). Next distractors. The warm start tried (2026-11-26): chaining hurts, averaging the independent estimates helps (a filter, not a recurrence).
+
+**Next on the robot (2026-11-27): ground truth** ("The probe on the robot", above: `probe_session` with the target
+sheet): the refinement's error against the truth, the real gain curve, the running mean's bias, and the real head
+fit's error (the prior's). Then the student (`student_distillation.md`).
 
 **The candidates as they were weighed (2026-11-25; decided on step 2's result):**
 

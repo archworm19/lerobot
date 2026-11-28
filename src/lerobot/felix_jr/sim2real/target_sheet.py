@@ -1,0 +1,183 @@
+"""The probe session's target sheet: where an upright object stands, known to a millimeter in every wrist frame.
+
+`docs/sim2real_grasp.md`, "The probe on the robot". An A4 sheet, landscape: ArUco markers around its border (14, 30 mm,
+`DICT_5X5_100`: not the calibration board's dictionary), and in the middle the object's footprint, marked by four short
+ticks just outside its circle (the object covers the center; the ticks barely show). A wrist or head frame that
+sees two markers or more gives the sheet's pose (`detect`: `camera_from_sheet`), so the object's pose in that camera's
+frame: no arm model, no head calibration in between. The truth's error: the placement on the ticks (~1 mm), the print's
+scale (checked: the 100 mm bar, `scale`), the markers' corners (sub-pixel).
+
+The sheet's frame: its origin at the footprint's center, x along the long side (right on the printed page), y up the
+page, z out of the paper (up, on the table). An upright object's bottom center is at the origin, its axis along z.
+
+  uv run --extra felix_jr python -m lerobot.felix_jr.sim2real.target_sheet --diameter-mm 45 --label pyri \
+      --out scratch/sheet_pyri.pdf
+
+Print at 100 % (no "fit to page") and measure the 100 mm bar: `probe_session --sheet-scale` takes the ratio.
+"""
+
+import argparse
+from dataclasses import dataclass
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+PAGE_MM = (297.0, 210.0)  # A4, landscape
+MARKER_MM = 30.0
+INSET_MM = 22.0  # a marker's center this far from the page's edges
+DICTIONARY = "DICT_5X5_100"
+MIN_MARKERS = 2  # one marker's four corners give a poor pose
+BORDER_PX = 3  # a marker with a corner this near the frame's edge is left out (cut by it)
+OUTLIER_PX = 1.5  # a corner farther than this from the fit is an outlier
+TICK_MM = (1.5, 7.0)  # the ticks: from this far outside the footprint's circle to this far
+DPI = 300
+
+
+def marker_centers_mm() -> np.ndarray:
+    """(14, 2): the markers' centers in the sheet's frame (mm): five along the top and the bottom, two up each side."""
+    half_x, half_y = PAGE_MM[0] / 2 - INSET_MM, PAGE_MM[1] / 2 - INSET_MM
+    xs = np.linspace(-half_x, half_x, 5)
+    rows = [(x, y) for y in (half_y, -half_y) for x in xs]
+    sides = [(x, y) for x in (-half_x, half_x) for y in (-half_y / 3, half_y / 3)]
+    return np.array(rows + sides)
+
+
+def _dictionary() -> "cv2.aruco.Dictionary":
+    return cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, DICTIONARY))
+
+
+def marker_corners_m(scale: float = 1.0) -> np.ndarray:
+    """(14, 4, 3): each marker's corners in the sheet's frame (m), OpenCV's order (top-left, clockwise, as printed)."""
+    s = MARKER_MM / 2
+    offsets = np.array([[-s, s], [s, s], [s, -s], [-s, -s]])
+    corners = marker_centers_mm()[:, None, :] + offsets[None]
+    return scale * np.concatenate([corners, np.zeros((*corners.shape[:2], 1))], axis=-1) / 1000
+
+
+def board(scale: float = 1.0) -> "cv2.aruco.Board":
+    """The sheet as an OpenCV board (its markers' ids 0-13), its size `scale` times the design's (the print's)."""
+    corners = marker_corners_m(scale).astype(np.float32)
+    return cv2.aruco.Board(list(corners), _dictionary(), np.arange(len(corners)))
+
+
+def render(diameter_mm: float, label: str = "", dpi: int = DPI) -> np.ndarray:
+    """The sheet at `dpi` (a grayscale image, the page's size): markers, the footprint's ticks, a 100 mm bar."""
+    ppm = dpi / 25.4
+    w, h = (int(round(v * ppm)) for v in PAGE_MM)
+    page = np.full((h, w), 255, np.uint8)
+
+    def px(x_mm: float, y_mm: float) -> tuple[int, int]:
+        return int(round((x_mm + PAGE_MM[0] / 2) * ppm)), int(round((PAGE_MM[1] / 2 - y_mm) * ppm))
+
+    side = int(round(MARKER_MM * ppm))
+    for i, (cx, cy) in enumerate(marker_centers_mm()):
+        x0, y0 = px(cx - MARKER_MM / 2, cy + MARKER_MM / 2)
+        page[y0 : y0 + side, x0 : x0 + side] = cv2.aruco.generateImageMarker(_dictionary(), i, side)
+    r = diameter_mm / 2
+    thick = max(1, int(round(0.5 * ppm)))
+    for angle in np.radians([0, 90, 180, 270]):
+        d = np.array([np.cos(angle), np.sin(angle)])
+        a, b = (r + TICK_MM[0]) * d, (r + TICK_MM[1]) * d
+        cv2.line(page, px(*a), px(*b), 0, thick)
+    # the 100 mm bar (to check the print's scale) and the words, between the bottom markers' row and the footprint
+    y_bar = -PAGE_MM[1] / 2 + INSET_MM + MARKER_MM / 2 + 12
+    cv2.line(page, px(-50, y_bar), px(50, y_bar), 0, thick)
+    for x in (-50, 50):
+        cv2.line(page, px(x, y_bar - 2), px(x, y_bar + 2), 0, thick)
+    text = f"probe target{(': ' + label) if label else ''}, {diameter_mm:g} mm across. Print at 100 %: the bar is 100 mm"
+    cv2.putText(page, text, px(-60, y_bar + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.08 * ppm / 2, 0, thick)
+    return page
+
+
+def save_pdf(page: np.ndarray, path: Path, dpi: int = DPI) -> None:
+    """The page as a PDF of its physical size (`dpi`)."""
+    from PIL import Image
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(page).save(path, resolution=float(dpi))
+
+
+@dataclass(frozen=True)
+class SheetPose:
+    """The sheet seen in one frame: `camera_from_sheet` (4, 4, m), the markers used, the inlier corners' fit (px).
+
+    `corners` of `found` were inliers (`OUTLIER_PX`).
+    """
+
+    camera_from_sheet: np.ndarray
+    markers: int
+    rms_px: float
+    corners: int = 0
+    found: int = 0
+
+
+def detect(
+    image_rgb: np.ndarray,
+    matrix: np.ndarray,
+    coeffs: np.ndarray | None = None,
+    fisheye: bool = False,
+    scale: float = 1.0,
+) -> SheetPose | None:
+    """The sheet's pose in a frame (RGB, through its lens: `matrix`, `coeffs`), or None with < `MIN_MARKERS` seen."""
+    gray = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2GRAY)
+    params = cv2.aruco.DetectorParameters()
+    params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+    corners, ids, _ = cv2.aruco.ArucoDetector(_dictionary(), params).detectMarkers(gray)
+    if ids is None:
+        return None
+    h, w = gray.shape
+    keep = []
+    for k, i in enumerate(ids.ravel()):
+        c = np.asarray(corners[k]).reshape(4, 2)
+        inside = (c.min(axis=0) >= BORDER_PX).all() and (
+            c.max(axis=0) <= [w - 1 - BORDER_PX, h - 1 - BORDER_PX]
+        ).all()
+        if (
+            0 <= i < len(marker_centers_mm()) and inside
+        ):  # (a marker cut by the frame's edge: its corners off)
+            keep.append(k)
+    if len(keep) < MIN_MARKERS:
+        return None
+    sheet = marker_corners_m(scale)
+    objects = np.concatenate([sheet[ids.ravel()[k]] for k in keep])
+    pixels = np.concatenate([np.asarray(corners[k], np.float64).reshape(4, 2) for k in keep])
+    d = np.zeros(0) if coeffs is None else np.asarray(coeffs, np.float64)
+    if fisheye:  # (the fit in normalized coordinates; the threshold scaled to them by the focal length)
+        points = cv2.fisheye.undistortPoints(pixels.reshape(-1, 1, 2), matrix, d).reshape(-1, 2)
+        k_used, d_used, threshold = np.eye(3), None, OUTLIER_PX / float(matrix[0, 0])
+    else:
+        k_used, d_used, points, threshold = matrix, (d if d.size else None), pixels, OUTLIER_PX
+    # far or grazing markers give a corner a few pixels off now and then: RANSAC, then a refinement on the inliers
+    ok, rvec, tvec, inliers = cv2.solvePnPRansac(
+        objects, points, k_used, d_used, reprojectionError=threshold, flags=cv2.SOLVEPNP_EPNP
+    )
+    if not ok or inliers is None or len(inliers) < 4 * MIN_MARKERS:
+        return None
+    use = inliers.ravel()
+    rvec, tvec = cv2.solvePnPRefineLM(objects[use], points[use], k_used, d_used, rvec, tvec)
+    pose = np.eye(4)
+    pose[:3, :3] = cv2.Rodrigues(rvec)[0]
+    pose[:3, 3] = tvec.ravel()
+    if fisheye:
+        projected = cv2.fisheye.projectPoints(objects[use].reshape(-1, 1, 3), rvec, tvec, matrix, d)[0]
+    else:
+        projected = cv2.projectPoints(objects[use], rvec, tvec, matrix, d if d.size else None)[0]
+    rms = float(np.sqrt(np.mean(np.sum((projected.reshape(-1, 2) - pixels[use]) ** 2, axis=1))))
+    markers = len({int(k) // 4 for k in use})
+    return SheetPose(pose, markers, rms, len(use), len(objects))
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Write the sheet for an object's diameter as a PDF (the module docstring)."""
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--diameter-mm", type=float, required=True)
+    parser.add_argument("--label", default="")
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args(argv)
+    save_pdf(render(args.diameter_mm, args.label), args.out)
+    print(f"wrote {args.out}: print at 100 % and measure the bar (100 mm)")
+
+
+if __name__ == "__main__":
+    main()

@@ -28,7 +28,7 @@ cylinder (red) and the head camera's (blue), and the head's attention (summed ov
 
 import argparse
 import json
-import pickle
+import pickle  # nosec B403: our own sessions' files
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -77,8 +77,6 @@ class RealFrame:
 
 def real_frames(sessions: Sequence[str], root: Path = SESSIONS_DIR) -> list[RealFrame]:
     """The sessions' wrist frames (the single views and the scans'), each after a head fit of a cylinder."""
-    import cv2
-
     from lerobot.felix_jr.harness.primitives import Cylinder
 
     out = []
@@ -103,10 +101,7 @@ def real_frames(sessions: Sequence[str], root: Path = SESSIONS_DIR) -> list[Real
             if not before:
                 continue
             cyl = next(p for p in before[-1].obj.parts.values() if isinstance(p, Cylinder))
-            k640, dist = view.camera.matrix(), np.asarray(view.camera.coeffs)
-            und = cv2.undistort(np.asarray(view.color), k640, dist)
-            k = k640.copy()
-            k[:2] *= W / view.camera.width
+            rgb, k, cam_from_pinch = prepare(view)
             pinch_from_root = np.linalg.inv(view.root_from_pinch)
             center = cyl.bottom_root[0] + cyl.axis_root[0] * float(cyl.height[0]) / 2
             fit = (
@@ -121,9 +116,9 @@ def real_frames(sessions: Sequence[str], root: Path = SESSIONS_DIR) -> list[Real
                     label,
                     scan,
                     view.arm,
-                    cv2.resize(und, (W, H), interpolation=cv2.INTER_AREA),
+                    rgb,
                     k,
-                    np.linalg.inv(view.pinch_from_camera),
+                    cam_from_pinch,
                     np.asarray(view.root_from_pinch),
                     fit,
                     f"{name}/{before[-1].id}",
@@ -131,6 +126,18 @@ def real_frames(sessions: Sequence[str], root: Path = SESSIONS_DIR) -> list[Real
                 )
             )
     return out
+
+
+def prepare(view: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """A `WristView` as the simulator renders: (RGB (H, W, 3) undistorted and resized, its pinhole, cam_from_pinch)."""
+    import cv2
+
+    k_full, dist = view.camera.matrix(), np.asarray(view.camera.coeffs)
+    und = cv2.undistort(np.asarray(view.color), k_full, dist)
+    k = k_full.copy()
+    k[:2] *= W / view.camera.width
+    rgb = cv2.resize(und, (W, H), interpolation=cv2.INTER_AREA)
+    return rgb, k, np.linalg.inv(view.pinch_from_camera)
 
 
 def chains(frames: Sequence[RealFrame], min_length: int = 3) -> dict[str, list[list[int]]]:
@@ -230,8 +237,13 @@ def estimate(
     dino: torch.nn.Module,
     device: str,
     batch: int = 32,
+    priors: np.ndarray | None = None,
 ) -> dict[str, dict[str, np.ndarray]]:
-    """Each head's estimates for `frames`: center, axis, size (pinch frame, m), in view; its attention (N, patches)."""
+    """Each head's estimates for `frames`: center, axis, size (pinch frame, m), in view; its attention (N, patches).
+
+    The prior heads' priors: `priors` (N, 8: center, axis, radius, height; pinch frame), default each frame's head
+    camera fit (`prior`).
+    """
     blocks = tuple(sorted({b for s in specs.values() for b in s.blocks}))
     out: dict[str, dict[str, list[np.ndarray]]] = {n: {} for n in heads}
     with torch.no_grad():
@@ -240,9 +252,12 @@ def estimate(
             rgb = torch.from_numpy(np.stack([f.rgb for f in chunk])).to(device)
             feats = features(dino, rgb, blocks)
             # (the prior heads' prior: each frame's head camera fit)
-            prior = torch.from_numpy(np.stack([globals()["prior"](f) for f in chunk]).astype(np.float32)).to(
-                device
+            given = (
+                priors[start : start + batch]
+                if priors is not None
+                else np.stack([globals()["prior"](f) for f in chunk])
             )
+            prior = torch.from_numpy(np.asarray(given, np.float32)).to(device)
             prior_z = standardize(prior, scale)
             for name, head in heads.items():
                 d = decode(run_head(head, specs[name], feats, prior_z, prior), scale)

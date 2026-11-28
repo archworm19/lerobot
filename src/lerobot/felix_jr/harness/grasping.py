@@ -1043,3 +1043,74 @@ def plan_pick(
         [stage, candidate.attack, candidate.grasp, lifted],
         candidate.settings,
     )
+
+
+def view_poses(
+    model: XleRobotModel,
+    candidate: GraspCandidate,
+    capture: Capture,
+    targets: Sequence[np.ndarray],
+    labels: Sequence[str],
+    obstacles: Sequence[Surface] = (),
+    keep_clear: Sequence[Surface] = (),
+    keep_clear_m: float = 0.015,
+) -> tuple[Poses, dict[str, str]]:
+    """Pinch frames to look from (`targets`, root frame (4, 4), e.g. around a candidate's attack point), solved in turn.
+
+    The poses for `sim2real.probe_session`'s wrist frames: each solved as `plan_pick`'s, from the last one kept, at the
+    candidate's jaw opening and settings, and kept if it passes the filters a grasp's attack point does (reach, the
+    joints' margin, the wrist camera `camera_clearance` from `obstacles`) and the move from the last one kept is clear
+    (`path_clearance` from `obstacles`, as `_paths_clear`; and the arm's points, fingertips included, `keep_clear_m`
+    from `keep_clear` all the way: the object looked at, as fitted). Returns the kept as `Poses` (in order, for
+    `execute.prepare_execution`) and the refused, by label, with why. Nothing moves.
+    """
+    claw, settings = candidate.claw, candidate.settings
+    ik = ArmIK(model, claw.arm, capture.arms, capture.head_ticks, claw.grasp.opening, claw.margin)
+    opening = _opening_deg(model, claw.arm, claw.open_apart)
+    kept: list[tuple[str, np.ndarray, FrameSolution]] = []
+    refused: dict[str, str] = {}
+    init = candidate.attack.x
+
+    def near(solution: FrameSolution) -> float:
+        return _clearance(path_points(model, claw.arm, solution.joints, opening), keep_clear)
+
+    for label, target in zip(labels, targets, strict=True):
+        solution = _solve(ik, claw, target, settings, init=init)
+        reason = _rejection(solution, label, settings)
+        if reason is None and _limit_margin_deg(ik, solution) < settings.min_joint_margin_deg:
+            reason = "a joint too near its bound"
+        camera = wrist_camera_position(model, claw.arm, solution) if reason is None else None
+        if (
+            camera is not None
+            and obstacles
+            and _clearance(camera[None], obstacles) < settings.camera_clearance
+        ):
+            reason = "the wrist camera too near an obstacle"
+        if reason is None and keep_clear and near(solution) < keep_clear_m:
+            reason = "the arm too near the object"
+        if reason is None and kept:
+            before = kept[-1][2]
+            if obstacles:
+                _, reason = _paths_clear(
+                    model, claw.arm, [(before, solution, opening)], obstacles, settings.path_clearance
+                )
+            if reason is None and keep_clear:
+                for t in np.linspace(0.0, 1.0, PATH_STEPS + 1)[1:-1]:
+                    joints = {
+                        k: before.joints[k] + t * (solution.joints[k] - before.joints[k])
+                        for k in before.joints
+                    }
+                    if _clearance(path_points(model, claw.arm, joints, opening), keep_clear) < keep_clear_m:
+                        reason = "the move there passes too near the object"
+                        break
+        if reason is not None:
+            refused[label] = reason
+            continue
+        kept.append((label, target, solution))
+        init = solution.x
+    if not kept:
+        raise ValueError(f"no view pose passes: {refused}")
+    poses = _as_poses(
+        model, claw, capture, [k[0] for k in kept], [k[1] for k in kept], [k[2] for k in kept], settings
+    )
+    return poses, refused
