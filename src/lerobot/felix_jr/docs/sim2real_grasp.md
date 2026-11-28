@@ -907,6 +907,35 @@ offsets were set on the 50 x 115 mm cylinder's sessions: **development**, `probe
 1.0-4.0 mm across a spot's frames, the head's fit 12-18 mm off): scored only to compare finished candidates (r2, the
 224 and 448 heads), nothing tuned on them.
 
+**Results: the views in the data (run `20261128_124118`, 2026-11-28; RTX 4090).** The pool (`views`: 9,216 starts from
+824 placements, 2,048 held out from 144; 16 workers: 64 crashed MuJoCo's compile and hung the pool), 92,160 frames at
+448 x 336 and 9,216 held out (3 min), r2's heads at 224 (20 epochs, 53 s each) and 448 (10 epochs, 122 s each). In
+simulation, `iter3_separate` on the held-out views: 5.0 / 12.6 mm at 224, 4.6 / 12.2 at 448 (median / p90; the prior
+alone 21.3 / 40.4). On the real sessions, the centre's median error from the head's fit (its bottom on the table):
+
+| session | r2 | v224 | v448 |
+| --- | --- | --- | --- |
+| dev: cyl50, the sheet | 21 | **9** | 31 |
+| dev: cyl50, the board | 28 | **15** | 37 |
+| test: cyl45 (45 x 145) | 25 | **16** | 23 |
+| test: cyl37 (37 x 70) | 17 | **12** | 24 |
+
+- **v224 wins everywhere, the held-out cylinders too:** the depth bias along the gripper's axis from -20 to -27 mm to -8
+  to -15; on the mjlab twins 3-4 mm (r2's 10-11): the views' share gone, on sizes not tuned on.
+- **v448 is better on the twins (2-3 mm) and worse on real frames:** at 448 the head sees the fine detail where the
+  real frames differ most from the renders (noise, blur, compression, texture); at 224 the downsampling smooths it.
+  Not without more augmentation (blur, noise, compression) at least.
+- **Does it read the image or pass the prior through?** (`scratch/prior_use.py`: each real frame given the truth plus
+  `HeadErrors` draws; the correction's slope against the correction needed, and the estimates' spread across priors
+  over the priors'.) Across the table it reads the image: slopes 0.8-1.0, the estimate moving 1-3 mm when the prior
+  moves 1.5 cm (spread ratios 0.06-0.3). Up and the height only partly: slopes 0.56-0.88 and ~0.7, ~60 % of the
+  prior's vertical error kept (the twins alike: learned, the image's cue for the height weak, the bottom hidden).
+  v224 leaves the 3D centre closer than its prior on 82 % / 69 % of the real frames (sheet / board; the twins 95 %
+  / 93 %; r2 51 % / 39 %); its misses mostly overshoots in depth, a minority (15-30 % on the weaker axes) the wrong way.
+- **The head camera's fit:** its top within 3 mm, its bottom 2.6-3.5 cm high (the fit spans what is marked); with
+  the bottom on the table, 4.4 / 6.6 mm on the dev sessions, better than v224 from it (9 / 15). Not acted on yet (the
+  sessions were for whether the probe sees the object, not the fit's accuracy).
+
 **The calibration's ChArUco board as the target** (`--target charuco`, added 2026-11-28): the object stands centered
 on its middle square (9 x 7 squares of 25 mm: the board's middle is that square's center); the corners it hides are
 not found, each named by the markers beside it, and one its edge pulls off is dropped before the pose is solved again
