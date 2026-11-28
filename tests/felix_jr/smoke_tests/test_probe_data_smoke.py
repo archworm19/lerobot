@@ -46,7 +46,10 @@ def _in_view(env, cyl) -> None:
     env.sim.sense()
 
 
-def test_the_labelled_object_is_the_rendered_one(tmp_path):
+@pytest.mark.parametrize(
+    ("w", "h"), [(224, 168), (448, 336)]
+)  # (the heads' sizes: one recording at the larger)
+def test_the_labelled_object_is_the_rendered_one(tmp_path, w, h):
     """Two worlds, the object moved into view, then after the arm moves: the cylinder the labels describe (`in_pinch`,
     `size`), put in the camera through the model's pinch-to-camera transform and drawn by the calibrated lens without
     its distortion (the renders are undistorted frames), covers the object's rendered pixels (IoU > 0.95)."""
@@ -54,7 +57,6 @@ def test_the_labelled_object_is_the_rendered_one(tmp_path):
     path = tmp_path / "pool.npz"
     _pool(model).save(path)
     cfg = me.env_cfg(model, num_envs=2, start_pool=path, randomize=False)
-    w, h = 224, 168
     cfg.scene.sensors = (*cfg.scene.sensors, camera_cfg(w, h, data_types=("rgb", "segmentation")))
     env = me.make_env(cfg, "cpu")
     env.reset()

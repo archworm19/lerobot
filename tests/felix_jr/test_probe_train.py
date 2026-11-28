@@ -255,3 +255,47 @@ def test_a_compiled_head_compiles_one_graph_for_training_and_its_sweep_stays_und
                 run_head(head, spec, feats, prior, prior)
             head.eval_rounds = None
     assert counters["stats"]["unique_graphs"] <= COMPILE_GRAPHS
+
+
+def test_heads_read_frames_of_their_own_size():
+    """A head of another size (448 x 336: a 24 x 32 patch grid) runs on its own grid, its prior projected at its size;
+    frames are area-averaged down to a head's size; a run trains at one size."""
+    from dataclasses import replace
+
+    import numpy as np
+
+    from lerobot.felix_jr.sim2real.probe_train import (
+        PRIOR_KINDS,
+        HeadSpec,
+        build,
+        resized,
+        run_head,
+        run_size,
+    )
+    from lerobot.felix_jr.sim2real.refine_heads import Projector
+
+    big = (448, 336)
+    assert HeadSpec("a", "attention").grid == GRID and HeadSpec("a", "attention", size=big).grid == (24, 32)
+    feats = {b: (torch.randn(2, DIM), torch.randn(2, 24 * 32, DIM)) for b in (9, 10, 11, 12)}
+    prior = torch.tensor([[0.0, 0.0, 0.05, 0.0, 1.0, 0.0, 0.02, 0.1]] * 2)
+    camera = _camera()
+    camera["k"] = camera["k"] * np.array([[2.0], [2.0], [1.0]])  # (the same lens at twice the size)
+    camera["scale"] = np.stack([np.zeros(8), np.ones(8)])
+    for kind in ("attention", *PRIOR_KINDS):
+        spec = HeadSpec(kind, kind, (9, 10, 11, 12), 4, size=big)
+        head = build(spec, camera)
+        out = run_head(head, spec, feats, prior.clone(), prior)
+        assert out.shape == (2, OUT), kind
+    small, large = Projector(**_camera()), Projector(camera["cam_from_pinch"], camera["k"], image=(336, 448))
+    off_axis = prior.clone()
+    off_axis[:, 0] = 0.02
+    assert torch.allclose(small(off_axis)[0], large(off_axis)[0], atol=1e-5)  # (the same place in the image)
+
+    frames = torch.zeros(1, 336, 448, 3, dtype=torch.uint8)
+    frames[:, ::2] = 200  # (every other row bright: an area average of 100)
+    down = resized(frames, (224, 168))
+    assert down.shape == (1, 168, 224, 3) and (down == 100).all()
+    assert resized(down, (224, 168)) is down
+    assert run_size([HeadSpec("a", "attention", size=big)]) == big
+    with pytest.raises(ValueError, match="several sizes"):
+        run_size([HeadSpec("a", "attention"), replace(HeadSpec("b", "mean"), size=big)])

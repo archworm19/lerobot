@@ -17,7 +17,8 @@ they look:
   (bilinear, `grid_sample`): hard geometry; the background and other objects not read at all.
 
 The projection (`Projector`): the cylinder's center, `RIM_POINTS` on each rim and its axis's two ends, through the
-wrist camera's pose in the pinch frame and its lens (undistorted, at 224 x 168), kept in the head's weights (buffers).
+wrist camera's pose in the pinch frame and its lens (undistorted, at the head's image size: 224 x 168 by default,
+`image`), kept in the head's weights (buffers); the patch grid follows from the size (14 px patches).
 """
 
 from typing import Any
@@ -26,8 +27,9 @@ import numpy as np
 import torch
 from torch import nn
 
-GRID = (12, 16)  # (rows, columns) of DINO's patches at 168 x 224
-IMAGE = (168, 224)
+PATCH = 14  # DINOv2's patch (px)
+IMAGE = (168, 224)  # (rows, columns) of the frames, the default; a head's own (`image`) in its spec
+GRID = (IMAGE[0] // PATCH, IMAGE[1] // PATCH)  # (rows, columns) of DINO's patches at the default
 WIDTH = 256  # the projected patch features' width
 RIM_POINTS = 8
 POINTS = 1 + 2 * RIM_POINTS + 2  # the center, the rims, the axis's ends
@@ -36,9 +38,18 @@ POINTS = 1 + 2 * RIM_POINTS + 2  # the center, the rims, the axis's ends
 class Projector(nn.Module):
     """A cylinder (pinch frame) to its points in DINO's patch grid, as `grid_sample` coordinates in [-1, 1]."""
 
-    def __init__(self, cam_from_pinch: np.ndarray | None = None, k: np.ndarray | None = None) -> None:
-        """The camera: its pose in the pinch frame (4x4) and its pinhole at 224 x 168 (3x3); identity until loaded."""
+    def __init__(
+        self,
+        cam_from_pinch: np.ndarray | None = None,
+        k: np.ndarray | None = None,
+        image: tuple[int, int] = IMAGE,
+    ) -> None:
+        """The camera: its pose in the pinch frame (4x4) and its pinhole at `image` (rows, columns; 3x3).
+
+        Identity until loaded.
+        """
         super().__init__()
+        self.image = tuple(image)
         self.register_buffer(
             "cam_from_pinch",
             torch.as_tensor(cam_from_pinch if cam_from_pinch is not None else np.eye(4), dtype=torch.float32),
@@ -76,7 +87,7 @@ class Projector(nn.Module):
         z = cam[..., 2].clamp(min=1e-3)
         u = self.k[0, 0] * cam[..., 0] / z + self.k[0, 2]
         v = self.k[1, 1] * cam[..., 1] / z + self.k[1, 2]
-        grid = torch.stack([2 * u / IMAGE[1] - 1, 2 * v / IMAGE[0] - 1], dim=-1)
+        grid = torch.stack([2 * u / self.image[1] - 1, 2 * v / self.image[0] - 1], dim=-1)
         valid = (cam[..., 2] > 0.01) & (grid.abs() <= 1.0).all(dim=-1)
         return grid, valid
 
@@ -97,11 +108,18 @@ class PriorEmbed(nn.Module):
 class _Corrector(nn.Module):
     """What the prior heads share: the patches projected, the prior embedded, the correction applied."""
 
-    def __init__(self, width: int, cam_from_pinch: np.ndarray | None, k: np.ndarray | None) -> None:
+    def __init__(
+        self,
+        width: int,
+        cam_from_pinch: np.ndarray | None,
+        k: np.ndarray | None,
+        image: tuple[int, int] = IMAGE,
+    ) -> None:
         super().__init__()
+        self.grid = (image[0] // PATCH, image[1] // PATCH)
         self.project_in = nn.Linear(width, WIDTH)
         self.embed = PriorEmbed()
-        self.projector = Projector(cam_from_pinch, k)
+        self.projector = Projector(cam_from_pinch, k, image)
         self.last_weights: torch.Tensor | None = None
 
     def correct(self, prior_z: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
@@ -125,10 +143,14 @@ class ResidualMLP(_Corrector):
     """The patches' mean and the class token beside the prior's embedding, an MLP: the correction."""
 
     def __init__(
-        self, width: int, cam_from_pinch: np.ndarray | None = None, k: np.ndarray | None = None
+        self,
+        width: int,
+        cam_from_pinch: np.ndarray | None = None,
+        k: np.ndarray | None = None,
+        image: tuple[int, int] = IMAGE,
     ) -> None:
         """The layers."""
-        super().__init__(width, cam_from_pinch, k)
+        super().__init__(width, cam_from_pinch, k, image)
         self.cls_in = nn.Linear(width, WIDTH)
         self.out = _mlp(3 * WIDTH)
 
@@ -155,22 +177,22 @@ class PriorQuery(_Corrector):
         queries: int = 4,
         heads: int = 4,
         soft: bool = False,
+        image: tuple[int, int] = IMAGE,
     ) -> None:
         """The layers; `soft`: the attention's geometric bias."""
-        super().__init__(width, cam_from_pinch, k)
+        super().__init__(width, cam_from_pinch, k, image)
         self.n_heads, self.soft = heads, soft
+        rows, cols = self.grid
         self.queries = nn.Parameter(0.02 * torch.randn(queries, WIDTH))
-        self.position = nn.Parameter(0.02 * torch.randn(GRID[0] * GRID[1], WIDTH))
+        self.position = nn.Parameter(0.02 * torch.randn(rows * cols, WIDTH))
         self.norm = nn.LayerNorm(WIDTH)
         self.attend = nn.MultiheadAttention(WIDTH, heads, batch_first=True)
         self.out = _mlp((queries + 1) * WIDTH)
         if soft:
             self.log_sigma = nn.Parameter(torch.tensor(np.log(2.0), dtype=torch.float32))  # (in patches)
-            rows, cols = torch.meshgrid(torch.arange(GRID[0]), torch.arange(GRID[1]), indexing="ij")
+            r, c = torch.meshgrid(torch.arange(rows), torch.arange(cols), indexing="ij")
             # each patch's center in grid_sample's coordinates
-            centers = torch.stack(
-                [(2 * cols + 1) / GRID[1] - 1, (2 * rows + 1) / GRID[0] - 1], dim=-1
-            ).reshape(-1, 2)
+            centers = torch.stack([(2 * c + 1) / cols - 1, (2 * r + 1) / rows - 1], dim=-1).reshape(-1, 2)
             self.register_buffer("patch_centers", centers.float())
 
     def _bias(self, prior: torch.Tensor, n_queries: int) -> torch.Tensor:
@@ -180,7 +202,9 @@ class PriorQuery(_Corrector):
         patches) from the nearest valid projected point; 0 everywhere where none is valid.
         """
         grid, valid = self.projector(prior)  # (B, P, 2), (B, P)
-        scale = torch.tensor([GRID[1] / 2, GRID[0] / 2], device=grid.device)  # (grid_sample units to patches)
+        scale = torch.tensor(
+            [self.grid[1] / 2, self.grid[0] / 2], device=grid.device
+        )  # (grid_sample units to patches)
         d = ((self.patch_centers[None, :, None] - grid[:, None]) * scale).norm(dim=-1)  # (B, patches, P)
         d = torch.where(valid[:, None], d, torch.full_like(d, 1e3)).min(dim=-1).values
         sigma = self.log_sigma.exp()
@@ -221,9 +245,10 @@ class PriorSample(_Corrector):
         cam_from_pinch: np.ndarray | None = None,
         k: np.ndarray | None = None,
         heads: int = 4,
+        image: tuple[int, int] = IMAGE,
     ) -> None:
         """The layers; the offsets start at none."""
-        super().__init__(width, cam_from_pinch, k)
+        super().__init__(width, cam_from_pinch, k, image)
         self.offsets = nn.Linear(WIDTH, POINTS * 2)
         nn.init.zeros_(self.offsets.weight)
         nn.init.zeros_(self.offsets.bias)
@@ -240,10 +265,10 @@ class PriorSample(_Corrector):
         """The corrected cylinder (B, 9)."""
         b = len(patches)
         e = self.embed(prior_z)
-        fmap = self.project_in(patches).transpose(1, 2).reshape(b, WIDTH, *GRID)
+        fmap = self.project_in(patches).transpose(1, 2).reshape(b, WIDTH, *self.grid)
         grid, valid = self.projector(prior)
         # (offsets in patches, at most 3 either way)
-        step = torch.tensor([2 / GRID[1], 2 / GRID[0]], device=grid.device)
+        step = torch.tensor([2 / self.grid[1], 2 / self.grid[0]], device=grid.device)
         grid = grid + 3 * torch.tanh(self.offsets(e).reshape(b, POINTS, 2)) * step
         sampled = nn.functional.grid_sample(fmap, grid[:, :, None], mode="bilinear", align_corners=False)
         tokens = sampled[..., 0].transpose(1, 2)  # (B, POINTS, WIDTH)
@@ -284,8 +309,8 @@ class _Round(nn.Module):
         valid: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """(the hidden state, the correction (B, 9), the attention's weights)."""
-        b = len(fmap)
-        step = torch.tensor([2 / GRID[1], 2 / GRID[0]], device=grid.device)
+        b, rows, cols = len(fmap), fmap.shape[-2], fmap.shape[-1]
+        step = torch.tensor([2 / cols, 2 / rows], device=grid.device)  # (a patch, the feature map's own grid)
         grid = grid + 3 * torch.tanh(self.offsets(hidden).reshape(b, POINTS, 2)) * step
         sampled = nn.functional.grid_sample(fmap, grid[:, :, None], mode="bilinear", align_corners=False)
         tokens = sampled[..., 0].transpose(1, 2)
@@ -317,9 +342,10 @@ class IterativeSample(_Corrector):
         rounds: int = 3,
         shared: bool = True,
         space: str = "pinch",
+        image: tuple[int, int] = IMAGE,
     ) -> None:
         """The rounds; `scale` (2, 8): the targets' standardization (mean, std), to re-project between rounds."""
-        super().__init__(width, cam_from_pinch, k)
+        super().__init__(width, cam_from_pinch, k, image)
         if space not in ("pinch", "image"):
             raise ValueError(f"space: pinch or image, not {space!r}")
         self.rounds, self.shared, self.space = rounds, shared, space
@@ -367,7 +393,7 @@ class IterativeSample(_Corrector):
     ) -> torch.Tensor:
         """The last round's corrected cylinder (B, 9)."""
         b = len(patches)
-        fmap = self.project_in(patches).transpose(1, 2).reshape(b, WIDTH, *GRID)
+        fmap = self.project_in(patches).transpose(1, 2).reshape(b, WIDTH, *self.grid)
         rounds = self.eval_rounds if (self.eval_rounds and self.shared) else self.rounds
         z, m = prior_z[:, :8], prior
         hidden = torch.tanh(self.embed(prior_z))
@@ -401,32 +427,35 @@ def build_prior_head(
     rounds: int = 1,
     shared: bool = True,
     space: str = "pinch",
+    image: tuple[int, int] = IMAGE,
 ) -> nn.Module:
-    """The prior head of `kind` on tokens `width` wide.
+    """The prior head of `kind` on tokens `width` wide, for frames of `image` (rows, columns).
 
-    `camera` ({"cam_from_pinch", "k"}, and "scale" for the iterative head): the wrist camera's; `rounds`, `shared`,
-    `space`: the iterative head's (`IterativeSample`).
+    `camera` ({"cam_from_pinch", "k"} at `image`, and "scale" for the iterative head): the wrist camera's; `rounds`,
+    `shared`, `space`: the iterative head's (`IterativeSample`).
     """
     cam = camera or {}
     args = (width, cam.get("cam_from_pinch"), cam.get("k"))
     if kind == "residual_mlp":
-        return ResidualMLP(*args)
+        return ResidualMLP(*args, image=image)
     if kind == "prior_query":
-        return PriorQuery(*args, queries=queries)
+        return PriorQuery(*args, queries=queries, image=image)
     if kind == "prior_soft":
-        return PriorQuery(*args, queries=queries, soft=True)
+        return PriorQuery(*args, queries=queries, soft=True, image=image)
     if kind == "prior_sample":
-        return PriorSample(*args)
+        return PriorSample(*args, image=image)
     if kind == "prior_iter":
-        return IterativeSample(*args, scale=cam.get("scale"), rounds=rounds, shared=shared, space=space)
+        return IterativeSample(
+            *args, scale=cam.get("scale"), rounds=rounds, shared=shared, space=space, image=image
+        )
     raise ValueError(f"no prior head kind {kind!r}")
 
 
-def sim_camera() -> dict[str, np.ndarray]:
+def sim_camera(image: tuple[int, int] = IMAGE) -> dict[str, np.ndarray]:
     """The wrist camera as the simulator renders it.
 
-    The wrist camera as the simulator renders it: its pose in the pinch frame and its lens at 224 x 168 (the
-    calibrated model's, without distortion).
+    Its pose in the pinch frame and its lens at `image` (rows, columns; the calibrated model's, without distortion,
+    scaled from its 640 x 480).
     """
     from lerobot.felix_jr.calibration.merge_urdf import wrist_camera_frame
     from lerobot.felix_jr.calibration.xle_robot_model import XleRobotModel, pinch_frame
@@ -440,5 +469,5 @@ def sim_camera() -> dict[str, np.ndarray]:
     )
     lens = model.wrist_cameras["right"]
     k = lens.matrix().copy()
-    k[:2] *= IMAGE[1] / lens.width
+    k[:2] *= image[1] / lens.width
     return {"cam_from_pinch": cam_from_pinch, "k": k}

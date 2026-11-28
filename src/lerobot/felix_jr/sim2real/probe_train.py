@@ -28,7 +28,7 @@ view's accuracy. Writes `<out>/heads.pt` (the heads and their specs, the standar
 import argparse
 import json
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +40,9 @@ from .start_pool import POOLS
 
 DIM = 384  # DINOv2-S's width
 BLOCKS = 12  # its depth
-GRID = (12, 16)  # (rows, columns) of patches at 168 x 224
+GRID = (12, 16)  # (rows, columns) of patches at 168 x 224 (the default size; a head's own: `HeadSpec.grid`)
+SIZE = (224, 168)  # the frames' width and height the heads read by default
+PATCH = 14
 QUERIES = 4
 VISIBLE_SHARE = 0.002  # in view: at least this share of the frame is the object (~75 px at 224 x 168)
 OUT = 3 + 3 + 2 + 1  # center, axis, radius and height, in view (a logit)
@@ -60,6 +62,14 @@ class HeadSpec:
     rounds: int = 1  # (the iterative prior head's: `refine_heads.IterativeSample`)
     shared: bool = True
     space: str = "pinch"
+    size: tuple[int, int] = (
+        SIZE  # the frames it reads (width, height): `resized` to it from what was recorded
+    )
+
+    @property
+    def grid(self) -> tuple[int, int]:
+        """Its patch grid (rows, columns)."""
+        return (self.size[1] // PATCH, self.size[0] // PATCH)
 
 
 BASIC_SPECS = (
@@ -130,6 +140,30 @@ def _normalized(dino: nn.Module, rgb: torch.Tensor) -> torch.Tensor:
     return (x - mean) / std
 
 
+def resized(rgb: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
+    """uint8 frames (B, H, W, 3) at `size` (width, height): area-averaged down (or bilinear up), as they are if so.
+
+    One recording serves heads of several sizes (rendered at the largest: downsampled, as the real frames are from
+    the camera's 640 x 480).
+    """
+    if rgb.shape[2] == size[0] and rgb.shape[1] == size[1]:
+        return rgb
+    x = rgb.permute(0, 3, 1, 2).float()
+    down = size[0] < rgb.shape[2]
+    x = nn.functional.interpolate(
+        x, size=(size[1], size[0]), mode="area" if down else "bilinear", align_corners=None if down else False
+    )
+    return x.round().clamp(0, 255).to(torch.uint8).permute(0, 2, 3, 1).contiguous()
+
+
+def run_size(specs: Any) -> tuple[int, int]:
+    """The one size (width, height) all of `specs` read (a run trains at one: DINO once a batch)."""
+    sizes = {tuple(s.size) for s in (specs.values() if isinstance(specs, dict) else specs)}
+    if len(sizes) != 1:
+        raise ValueError(f"the heads read frames of several sizes ({sorted(sizes)}): one a run")
+    return next(iter(sizes))
+
+
 @torch.no_grad()
 def tokens(dino: nn.Module, rgb: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """(class token (B, DIM), patch tokens (B, rows * columns, DIM)), float32, the last block's, of uint8 frames."""
@@ -190,11 +224,18 @@ class MeanHead(nn.Module):
 class AttentionHead(nn.Module):
     """Learned queries attending over the patch tokens (a learned position embedding added), a small MLP."""
 
-    def __init__(self, width: int = DIM, queries: int = QUERIES, hidden: int = 256, heads: int = 6) -> None:
-        """The queries, the position embedding, the attention and the MLP."""
+    def __init__(
+        self,
+        width: int = DIM,
+        queries: int = QUERIES,
+        hidden: int = 256,
+        heads: int = 6,
+        grid: tuple[int, int] = GRID,
+    ) -> None:
+        """The queries, the position embedding (one a patch of `grid`), the attention and the MLP."""
         super().__init__()
         self.queries = nn.Parameter(0.02 * torch.randn(queries, width))
-        self.position = nn.Parameter(0.02 * torch.randn(GRID[0] * GRID[1], width))
+        self.position = nn.Parameter(0.02 * torch.randn(grid[0] * grid[1], width))
         self.norm = nn.LayerNorm(width)
         self.attend = nn.MultiheadAttention(width, heads, batch_first=True)
         self.mlp = nn.Sequential(nn.Linear(queries * width, hidden), nn.GELU(), nn.Linear(hidden, OUT))
@@ -217,11 +258,14 @@ def build(spec: HeadSpec, camera: dict[str, Any] | None = None) -> nn.Module:
     if spec.kind == "mean":
         return MeanHead(width)
     if spec.kind == "attention":
-        return AttentionHead(width, spec.queries)
+        return AttentionHead(width, spec.queries, grid=spec.grid)
     if spec.kind in PRIOR_KINDS:
         from .refine_heads import build_prior_head
 
-        return build_prior_head(spec.kind, width, spec.queries, camera, spec.rounds, spec.shared, spec.space)
+        image = (spec.size[1], spec.size[0])
+        return build_prior_head(
+            spec.kind, width, spec.queries, camera, spec.rounds, spec.shared, spec.space, image
+        )
     raise ValueError(f"no head kind {spec.kind!r}")
 
 
@@ -256,7 +300,10 @@ def load_heads(path: Path, device: str) -> tuple[dict[str, nn.Module], dict[str,
     saved = torch.load(path, map_location=device)
     raw = saved.get("specs")
     specs = (
-        {n: HeadSpec(**{**s, "blocks": tuple(s["blocks"])}) for n, s in raw.items()}
+        {
+            n: HeadSpec(**{**s, "blocks": tuple(s["blocks"]), "size": tuple(s.get("size", SIZE))})
+            for n, s in raw.items()
+        }
         if raw
         else {n: LEGACY[n] for n in saved["heads"]}
     )
@@ -534,6 +581,7 @@ def evaluate(
     for h in heads.values():
         h.eval()
     blocks = _blocks(specs)
+    size = run_size(specs)
     labels = data.on_device(device)
     table_t = mean_t = None
     if prior_table is not None:
@@ -544,7 +592,7 @@ def evaluate(
         mean_t = torch.as_tensor(mean_size, dtype=torch.float32, device=device)
     with torch.no_grad():
         for frames, idx in loader(data.folder, batch, False, workers, device=device):
-            rgb = frames.to(device, non_blocking=True)
+            rgb = resized(frames.to(device, non_blocking=True), size)
             idx = idx.to(device)
             feats = features(dino, rgb, blocks)
             prior = prior_z = None
@@ -666,7 +714,8 @@ def train(
             )
         from .refine_heads import sim_camera
 
-        camera = sim_camera()
+        size = run_size(specs)
+        camera = sim_camera((size[1], size[0]))
         camera["scale"] = scale.cpu().numpy()  # (the iterative head re-projects between rounds)
     mean_size = seen_targets[:, 6:8].mean(axis=0)
     test_table = test.prior_table(seed + 10_000) if uses_prior else None  # (the same priors every evaluation)
@@ -678,6 +727,7 @@ def train(
         for h in heads.values():
             h.compile()
     blocks = _blocks(by_name)
+    size = run_size(specs)
     labels = data.on_device(device)
     mean_t = torch.as_tensor(mean_size, dtype=torch.float32, device=device)
     batches = loader(data.folder, batch, True, workers, seed, device)
@@ -702,7 +752,7 @@ def train(
             if step >= per_epoch:
                 break
             waited += time.perf_counter() - fetched
-            rgb = frames.to(device, non_blocking=True)
+            rgb = resized(frames.to(device, non_blocking=True), size)
             idx = idx.to(device, non_blocking=True)
             target, seen = labels["targets"][idx], labels["visible"][idx]
             prior = prior_z = None
@@ -819,6 +869,14 @@ def main(argv: list[str] | None = None) -> None:
         metavar="HEADS_PT",
         help="evaluate a trained heads.pt on --test (its priors as training's evaluation drew them); --train unused",
     )
+    parser.add_argument(
+        "--size",
+        type=int,
+        nargs=2,
+        default=list(SIZE),
+        metavar=("W", "H"),
+        help="the frames the heads read (default 224 168): resized on the GPU from what was recorded",
+    )
     args = parser.parse_args(argv)
     if args.eval_only is not None:
         dino = dinov2_small(args.device, args.hub)
@@ -844,7 +902,7 @@ def main(argv: list[str] | None = None) -> None:
         args.device,
         args.hub,
         args.seed,
-        SPECS[args.heads],
+        tuple(replace(s, size=tuple(args.size)) for s in SPECS[args.heads]),
         args.augment,
         args.workers,
         args.max_steps,

@@ -11,7 +11,8 @@ calibrated model: within a fraction of a millimeter).
   python -m lerobot.felix_jr.sim2real.probe_twin probe3_cyl50_sheet [probe2_cyl50 ...] --out <dir> [--looks 8]
       [--device cuda:0]
 
-Writes `<out>/twins.npz`: `rgb` (N, 168, 224, 3), and per twin its session, spot, frame (`frames_of`'s order) and
+Writes `<out>/twins.npz`: `rgb` (N, H, W, 3; `--size`, default 224 x 168: a larger head's frames resized down for the
+smaller), and per twin its session, spot, frame (`frames_of`'s order) and
 look. `probe_session --evaluate`'s heads then read it with the real frames (`twin_scores`).
 """
 
@@ -26,7 +27,12 @@ from . import probe_session as ps
 
 
 def render_spot(
-    records: list[ps.Placement], frames: list[ps.Frame], spot: int, looks: int, device: str
+    records: list[ps.Placement],
+    frames: list[ps.Frame],
+    spot: int,
+    looks: int,
+    device: str,
+    size: tuple[int, int] = (224, 168),
 ) -> tuple[np.ndarray, float]:
     """The twins of one spot's frames (`looks` each): RGB (n * looks, H, W, 3), and the pinch frames' worst miss (m)."""
     from lerobot.felix_jr.calibration.xle_robot_model import XleRobotModel
@@ -51,7 +57,7 @@ def render_spot(
         randomize=False,
         appearance=True,
     )
-    cfg.scene.sensors = (*cfg.scene.sensors, camera_cfg(224, 168, ("rgb",)))
+    cfg.scene.sensors = (*cfg.scene.sensors, camera_cfg(size[0], size[1], ("rgb",)))
     env = me.make_env(cfg, device=device)
     env.reset()
     m, qpos = env.sim.mj_model, env.sim.data.qpos
@@ -70,7 +76,7 @@ def render_spot(
     return rgb, miss
 
 
-def render(names: list[str], looks: int, device: str) -> dict[str, Any]:
+def render(names: list[str], looks: int, device: str, size: tuple[int, int] = (224, 168)) -> dict[str, Any]:
     """Every session's twins (the module docstring)."""
     out: dict[str, list[Any]] = {"rgb": [], "session": [], "spot": [], "frame": [], "look": []}
     misses = []
@@ -78,7 +84,7 @@ def render(names: list[str], looks: int, device: str) -> dict[str, Any]:
         records = ps.load(name)
         frames, _ = ps.frames_of(records)
         for spot in sorted({f.spot for f in frames}):
-            rgb, miss = render_spot(records, frames, spot, looks, device)
+            rgb, miss = render_spot(records, frames, spot, looks, device, size)
             index = [k for k, f in enumerate(frames) if f.spot == spot]
             out["rgb"].append(rgb)
             out["session"] += [name] * len(rgb)
@@ -103,8 +109,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--looks", type=int, default=8)
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--size", type=int, nargs=2, default=[224, 168], metavar=("W", "H"))
     args = parser.parse_args(argv)
-    twins = render(args.names, args.looks, args.device)
+    twins = render(args.names, args.looks, args.device, tuple(args.size))
     args.out.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(args.out / "twins.npz", **twins, names=np.array(args.names))
     (args.out / "summary.json").write_text(

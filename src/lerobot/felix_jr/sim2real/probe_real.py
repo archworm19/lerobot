@@ -44,6 +44,7 @@ from .probe_train import (
     dinov2_small,
     features,
     load_heads,
+    resized,
     run_head,
     standardize,
 )
@@ -128,15 +129,18 @@ def real_frames(sessions: Sequence[str], root: Path = SESSIONS_DIR) -> list[Real
     return out
 
 
-def prepare(view: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """A `WristView` as the simulator renders: (RGB (H, W, 3) undistorted and resized, its pinhole, cam_from_pinch)."""
+def prepare(view: Any, size: tuple[int, int] = (W, H)) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """A `WristView` as the simulator renders: (RGB undistorted and resized, its pinhole, cam_from_pinch).
+
+    At `size` (width, height).
+    """
     import cv2
 
     k_full, dist = view.camera.matrix(), np.asarray(view.camera.coeffs)
     und = cv2.undistort(np.asarray(view.color), k_full, dist)
     k = k_full.copy()
-    k[:2] *= W / view.camera.width
-    rgb = cv2.resize(und, (W, H), interpolation=cv2.INTER_AREA)
+    k[:2] *= size[0] / view.camera.width
+    rgb = cv2.resize(und, tuple(size), interpolation=cv2.INTER_AREA)
     return rgb, k, np.linalg.inv(view.pinch_from_camera)
 
 
@@ -244,30 +248,35 @@ def estimate(
     The prior heads' priors: `priors` (N, 8: center, axis, radius, height; pinch frame), default each frame's head
     camera fit (`prior`).
     """
-    blocks = tuple(sorted({b for s in specs.values() for b in s.blocks}))
     out: dict[str, dict[str, list[np.ndarray]]] = {n: {} for n in heads}
+    by_size: dict[tuple[int, int], list[str]] = {}
+    for name in heads:  # (DINO once a batch for each size the heads read; the frames resized down to it)
+        by_size.setdefault(specs[name].size, []).append(name)
     with torch.no_grad():
         for start in range(0, len(frames), batch):
             chunk = frames[start : start + batch]
-            rgb = torch.from_numpy(np.stack([f.rgb for f in chunk])).to(device)
-            feats = features(dino, rgb, blocks)
-            # (the prior heads' prior: each frame's head camera fit)
-            given = (
-                priors[start : start + batch]
-                if priors is not None
-                else np.stack([globals()["prior"](f) for f in chunk])
-            )
-            prior = torch.from_numpy(np.asarray(given, np.float32)).to(device)
-            prior_z = standardize(prior, scale)
-            for name, head in heads.items():
-                d = decode(run_head(head, specs[name], feats, prior_z, prior), scale)
-                weights = getattr(head, "last_weights", None)
-                if (
-                    weights is not None and weights.shape[-1] == 12 * 16
-                ):  # (over the patches; a sampling head's: its points)
-                    d["attention"] = weights.float().sum(dim=1)
-                for k, v in d.items():
-                    out[name].setdefault(k, []).append(v.float().cpu().numpy())
+            for size, names in by_size.items():
+                blocks = tuple(sorted({b for n in names for b in specs[n].blocks}))
+                rgb = resized(torch.from_numpy(np.stack([f.rgb for f in chunk])).to(device), size)
+                feats = features(dino, rgb, blocks)
+                # (the prior heads' prior: each frame's head camera fit)
+                given = (
+                    priors[start : start + batch]
+                    if priors is not None
+                    else np.stack([globals()["prior"](f) for f in chunk])
+                )
+                prior = torch.from_numpy(np.asarray(given, np.float32)).to(device)
+                prior_z = standardize(prior, scale)
+                for name in names:
+                    head = heads[name]
+                    d = decode(run_head(head, specs[name], feats, prior_z, prior), scale)
+                    weights = getattr(head, "last_weights", None)
+                    if (
+                        weights is not None and weights.shape[-1] == 12 * 16
+                    ):  # (over the patches; a sampling head's: its points)
+                        d["attention"] = weights.float().sum(dim=1)
+                    for k, v in d.items():
+                        out[name].setdefault(k, []).append(v.float().cpu().numpy())
     return {n: {k: np.concatenate(v) for k, v in d.items()} for n, d in out.items()}
 
 

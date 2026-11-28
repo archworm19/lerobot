@@ -860,6 +860,46 @@ gripper's axis (`iter3_separate`, the truth as prior; the head's prior the same)
   the object still, beside the teacher's rollouts; the student's own rollouts later, DAgger's); (2) the look's work
   (stronger randomization, compositing), each scored on these sessions (`probe_session --evaluate`, `probe_twin`).
 
+**Next: the views in the data, and a second resolution (built 2026-11-28, for a pod run).**
+
+- **Where the views fall outside the data.** The object in the pinch frame, 10th-90th percentile, against `probe_data`
+  frames from short episodes on `multi2`'s starts (CPU dry runs): its distance 3.5-9.6 cm (the sessions 8.5-16), and
+  the pinch point's height on the object 0.59-1.31 of its height (the sessions 1.13-1.56: the harness's side grasps,
+  seen from 3-8 cm back along their downward approach, put the gripper ~3.5 cm higher on the object than the bank's
+  attack starts do).
+- **A data pool for the views** (`start_pool --perception-mean/--perception-std/--perception-width/
+  --execution-width`: the attack pool's offset from the grasp, only for data, the teacher's pools unchanged): mean
+  along -3 cm, up +2.5 cm, spread 2 / 1.5 / 2 cm (along, across, up), the joints' spread x2: the distance 6.2-14.6 cm,
+  the pinch point's height 0.74-1.88 (the sessions inside both). The other pools (at the object, in the jaws, lifted)
+  keep the near and held frames: one pool, one `probe_data` run of short episodes (`--steps`, `--every`).
+- **Two resolutions from one recording.** The heads read frames of their spec's size (`HeadSpec.size`, `--size`; the
+  patch grid and the refinement heads' camera follow: `refine_heads.sim_camera(image)`); `probe_train` resizes on the
+  GPU from what was recorded (area-averaged down: `resized`), so frames recorded at 448 x 336 train heads at 224 x 168
+  and at 448 x 336 (and the 224 x 168 heads see frames downsampled as the real ones are, not rendered at 224). The labels
+  checked on the renders at 448 x 336 too (`test_probe_data_smoke`, IoU > 0.95); `probe_real.prepare`, `estimate`,
+  `probe_session --evaluate` and `--live`, `probe_twin --size` take the heads' sizes.
+
+The pod run:
+
+```bash
+# the pool (CPU, ~10 min on 6 workers for 16k; the split as multi2's: by placement, seed 0)
+python -m lerobot.felix_jr.sim2real.start_pool <banks>/multi2.jsonl <pools>/views.npz --holdout 0.15 \
+    --per-pool attack=8192 at_object=4096 in_jaws=4096 lifted=2048 --test-per-pool 1024 --workers 16 \
+    --perception-mean -0.03 0 0.025 --perception-std 0.02 0.015 0.02 --perception-width 1 --execution-width 2
+# the frames at 448 x 336 (~450 kB each: ~90k train ~40 GB, ~8k test), short episodes, 3 frames each
+python -m lerobot.felix_jr.sim2real.probe_data <run 20261125_154528>/train --checkpoint model_600.pt \
+    --pool <pools>/views_train.npz --out <data>/views448 --worlds 1024 --rounds 30 --steps 24 --every 8 \
+    --size 448 336 --appearance
+python -m lerobot.felix_jr.sim2real.probe_data ... --pool <pools>/views_test.npz --out <data>/views448_test --rounds 3 ...
+# the heads (r2's), at each size
+python -m lerobot.felix_jr.sim2real.probe_train --train <data>/views448 --test <data>/views448_test \
+    --heads refine2 --size 224 168 --out <out>/v224 --workers 8
+python -m lerobot.felix_jr.sim2real.probe_train ... --size 448 336 --batch 256 --out <out>/v448
+```
+
+Then at home: `probe_twin` (`--size 448 336`) and `scratch/twin_eval.py` (the views' share), `probe_session --evaluate
+probe2_cyl50 probe3_cyl50_sheet` (all of it), against r2.
+
 **The calibration's ChArUco board as the target** (`--target charuco`, added 2026-11-28): the object stands centered
 on its middle square (9 x 7 squares of 25 mm: the board's middle is that square's center); the corners it hides are
 not found, each named by the markers beside it, and one its edge pulls off is dropped before the pose is solved again

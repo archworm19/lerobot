@@ -334,7 +334,7 @@ class LiveView:
 
         from .probe_real import RealFrame, estimate, prepare
 
-        rgb, k, cam_from_pinch = prepare(view)
+        rgb, k, cam_from_pinch = prepare(view, self.specs[self.name].size)
         if record.head_fit is None:
             raise ValueError("no head fit for the live view")
         prior = fit_in_pinch(record.head_fit, view.root_from_pinch)
@@ -875,9 +875,12 @@ def evaluate(args: argparse.Namespace) -> None:
         raise SystemExit("no frame to score")
     result: dict[str, Any] = {"frames": len(frames), "missed": missed, "arm": arm_check(frames, records)}
     real_priors = head_fit_priors(frames, records)
+    loaded = [(path, *load_heads(path, args.device)) for path in args.heads]
+    # (the frames prepared at the largest size a head reads; `estimate` resizes them down for the others)
+    size = max((sp.size for _, _, specs, _ in loaded for sp in specs.values()), key=lambda wh: wh[0])
     real = []
     for f, p in zip(frames, real_priors, strict=True):
-        rgb, k, cam_from_pinch = prepare(f.view)
+        rgb, k, cam_from_pinch = prepare(f.view, size)
         real.append(
             RealFrame(
                 ",".join(args.names),
@@ -904,8 +907,7 @@ def evaluate(args: argparse.Namespace) -> None:
     out_dir = args.out
     out_dir.mkdir(parents=True, exist_ok=True)
     first = True
-    for path in args.heads:
-        heads, specs, scale = load_heads(path, args.device)
+    for path, heads, specs, scale in loaded:
         for name in heads:
             one, spec = {name: heads[name]}, {name: specs[name]}
             est = estimate(real, one, spec, scale, dino, args.device, priors=real_priors)[name]

@@ -106,3 +106,17 @@ def test_the_pool_file_round_trips_and_is_checked(tmp_path):
             [0.02, 0.1, 0.05],
             0.78,
         )
+
+
+def test_a_data_pool_s_starts_are_widened_and_the_rest_kept():
+    from lerobot.felix_jr.sim2real.start_pool import start_config
+    from lerobot.felix_jr.sim2real.starts import StartConfig
+
+    assert start_config() == StartConfig()
+    wide = start_config(std=(0.02, 0.015, 0.015), perception_width=1.0, execution_width=2.0)
+    assert wide.perception_std_m == {"along": 0.02, "across": 0.015, "up": 0.015}
+    assert wide.perception_width == 1.0 and wide.execution_width == 2.0
+    assert (
+        wide.perception_mean_m == StartConfig().perception_mean_m
+        and wide.pool_weights == StartConfig().pool_weights
+    )
