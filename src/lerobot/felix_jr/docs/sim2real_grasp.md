@@ -972,8 +972,41 @@ hides its middle), and reads two ways when symmetric.
 
 The goal: a grasp policy on the wrist camera's images that transfers to the robot, distilled from the privileged
 teacher (`rl_experiments.md`) through a frozen DINOv2-S. Each step is scored the same way: in simulation (the probe's
-held-out errors: by distance, by axis, the size) and on the real frames (`probe_real.py`: the scans' spread, the size
-against the measured objects, the axis's tilt, the offset from the head camera's fit). Results: the sections above.
+held-out errors: by distance, by axis, the size), on the real sessions with ground truth (`probe_session --evaluate`:
+the dev sessions `probe2_cyl50`, `probe3_cyl50_sheet`; the test sessions `probe1_cyl45_sheet`, `probe1_cy37_sheet`
+only for finished candidates), and on their twins in the training's renderer (`probe_twin`, `scratch/twin_eval.py`:
+what the views cost apart from the look). Results: the sections above. (Before 2026-11-27, on real frames without
+ground truth: `probe_real.py`, the scans' spread.)
+
+**Where it stands (2026-11-28).** The best probe head is **v224** (run `20261128_124118`: r2's 3-round refinement
+trained on views like the sessions', at 224 x 168): on the real sessions 9-16 mm (median, the centre; r2 17-28), on
+their twins 3-4 mm. It reads the image across the table (the prior's offset not passed through), only partly up and
+for the height. What is left is **the look** (real against twin, the same views): a depth bias of -8 to -15 mm along
+the gripper's axis. 448 x 336 is better on twins and worse on real frames (the fine detail the look differs most in).
+Views on the GPU at each reset (`ViewNoise`) replace the CPU view pool. The head camera's fit: its top within 3 mm, its
+bottom 2.6-3.5 cm high (with the bottom on the table: 4-7 mm); held off (the sessions were to see whether the probe
+reads the object, not to tune the fit).
+
+**Next, in order (decided 2026-11-28):**
+
+1. **The look, the cheap part: image augmentations and the renders' shadows** (~half a day, one pod run). In
+   `probe_train.augment` (on the GPU, with the colour jitter and noise already there): defocus and motion blur, sensor
+   noise as a camera's (shot and read), JPEG compression, vignetting, a little lens distortion left over, the
+   resize's round trip; in the renders, shadows (`camera_cfg(use_shadows=True)`), more varied light and specular
+   materials. Scored on the four sessions and their twins against v224; and v448 again (does it recover with the
+   augmentations: then the gap is the fine detail's statistics).
+2. **The student: D0 and D1** (`student_distillation.md`): the online loop (environment, renders, DINO, the probe, the
+   student, the teacher's labels) and the behavior-cloning baseline, in simulation. Not waiting on the look: the
+   student reads the probe's estimate (filtered across frames) and proprioception, so every improvement to the probe
+   carries over; and how small the look's gap must be is the student's closed loop's to say (the teacher alone fell
+   apart under slowly drifting estimates; a student trained by DAgger on the probe's own errors should tolerate more).
+3. **Compositing, later** (~1.5-2 days, a robot session for backgrounds): the rendered foreground (object, fingers)
+   onto real wrist frames of the empty table (the segmentation already rendered). When the sessions or the student's
+   closed loop say the background still matters (the distractor test: a second object beside the target), or the gap
+   is the bottleneck. Expected to help with the background more than with the object's own depth bias.
+
+**Held off:** the head camera's fit (its bottom on the table); 448 x 336 (until the augmentations); distractors in the
+simulation (with compositing, or the student); the left arm.
 
 **Done (2026-11-23 to 25):** the wrist camera in mjlab and its cost; the probe (frozen DINOv2-S plus heads: ~1 mm
 across the jaws in simulation, the signs right); the closed-loop test (74.6 % against 96.7 %: it grasps, then steers

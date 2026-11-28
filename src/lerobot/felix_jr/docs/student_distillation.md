@@ -5,6 +5,11 @@ The third step of the vision line (`sim2real_grasp.md`, "The vision roadmap"): t
 DINOv2-S and the cylinder heads, plus proprioception. Here: what the papers we follow did, what that means for us, and
 the experiments in order. Nothing below is built yet.
 
+**Where it starts (2026-11-28):** after the look's augmentations (`sim2real_grasp.md`, "The vision roadmap"), D0 and
+D1 below. The student's eyes are the probe (v224 for now: 9-16 mm on the real sessions); it reads the probe's refined
+cylinder, filtered across frames (the running mean, reset at contact), and proprioception, so the probe's later
+improvements carry over without retraining the student's machinery.
+
 ## What the papers did
 
 **OmniReset** ("Emergent Dexterity via Diverse Resets and Large-Scale Reinforcement Learning", arXiv 2603.15789; our
