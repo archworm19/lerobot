@@ -841,6 +841,25 @@ along the fingers and 4 cm below them even at the grasp; inside the training's r
   the look (plain MuJoCo's and the real's); wrong there too, these poses are outside the training's (then frames from
   views like these in the data: the policy's own, DAgger's).
 
+**The decisive twin: the training's renderer** (`sim2real/probe_twin.py`, 2026-11-28; mjlab on Warp's CPU device, a
+few seconds a spot: no pod needed; each real frame's joints, the object at its truth on the true table, 8 randomized
+looks a frame; the simulator's pinch frames at the real ones'; scored by `sim2real/scratch/twin_eval.py`). Along the
+gripper's axis (`iter3_separate`, the truth as prior; the head's prior the same):
+
+| | sheet, 8-9 / 9-13 cm | board, 6-9 / 9-13 / 13+ cm | median |error| |
+| --- | --- | --- | --- |
+| real frames | -12 / -23 | -17 / -23 / -64 | 22-30 mm |
+| mjlab twins (the training's look) | -8 / -10 | -5 / -10 / -20 | 10-11 mm |
+| plain-MuJoCo twins | -10 / -16 | -7 / -17 / -35 | 17-18 mm |
+
+- **Two causes, about equal.** (1) **The views:** on its own renderer at these poses the head is ~10 mm off (2-3
+  mm on its held-out frames), biased short, more with distance: these views are not the teacher's rollouts' (the
+  frames it learned from). (2) **The look:** the real frames double it at the same poses (plain MuJoCo's style alone
+  costs several mm).
+- **The fixes:** (1) frames from views like these in the probe's data (arm poses drawn around the attack point with
+  the object still, beside the teacher's rollouts; the student's own rollouts later, DAgger's); (2) the look's work
+  (stronger randomization, compositing), each scored on these sessions (`probe_session --evaluate`, `probe_twin`).
+
 **The calibration's ChArUco board as the target** (`--target charuco`, added 2026-11-28): the object stands centered
 on its middle square (9 x 7 squares of 25 mm: the board's middle is that square's center); the corners it hides are
 not found, each named by the markers beside it, and one its edge pulls off is dropped before the pose is solved again
