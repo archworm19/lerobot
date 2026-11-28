@@ -19,6 +19,16 @@ episode (`episode`: runs of consecutive frames, `--every 1`, split at resets) an
 across a run's frames, the teacher's actor as the start, the squared error weighted by 1/std^2), (c) the student in
 `probe_loop`'s closed loop.
 
+**Two students, in order (decided 2026-11-28):** first the teacher's own actor with its object columns (14 of its 42
+inputs: `object_in_root`, `object_in_pinch`, `object_size`) filled from the probe's estimate, started from the teacher's
+weights: cheap, interpretable (perception and action apart), the machinery's check. Then, the one expected to be better
+in the long run: **a student on the image itself**, from scratch, with no privileged fields: DINO's patch features
+(frozen) through an attention head (the deformable sampling kept as its first layer) beside the robot's own readings (the
+other 28 columns) to the action, the cylinder kept as an auxiliary output (a regularizer, and a check that it sees the
+object). The same data serves both (each frame's image, observation and teacher's action). For it the real error must
+come in through the image (the rendered cylinder offset from the physical one, the look's work), and DAgger matters more
+(from scratch, cloning drifts further).
+
 ## What the papers did
 
 **OmniReset** ("Emergent Dexterity via Diverse Resets and Large-Scale Reinforcement Learning", arXiv 2603.15789; our
