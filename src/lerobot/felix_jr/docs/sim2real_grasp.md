@@ -821,6 +821,26 @@ pickled as `__main__`'s.)
   works (6-9 cm, 5 frames only) the real frames are ~8 mm worse than their renders: the look's share, the board's
   checkerboard among it; the target sheet's spots (plain around the object) are next.
 
+**`probe3_cyl50_sheet` (2026-11-28; the target sheet, plain around the object; the views moved in; 2 spots, 32
+frames).** No wrist frame found the sheet at first, with 5-10 markers in each: EPnP on the raw pixels with the wrist's
+strong rational lens was tens of pixels off, and OpenCV's RANSAC failed even on exact corners of a steep view; the
+corners are now undistorted first and the pose fitted on all of them, then without those far off (both spots
+recovered from their saved frames: 16 of 16, the truth within 1.3 / 2.2 mm). The head's fit (the table now the head's):
+14 and 18 mm off. Along the gripper's axis, estimate minus truth (`iter3_separate`, from the truth as prior; the
+head's prior the same), real frames against their twin renders: **-11 / -10 mm at 8-9 cm, -23 / -16 at 9-13**
+(on the board: -15 / -7, -22 / -17). (The new views still put the object 8.5-12.6 cm from the pinch point: it is 4 cm
+along the fingers and 4 cm below them even at the grasp; inside the training's range.)
+
+- **The board cost a few mm near; the sheet does not remove the bias.** Most of it is on the plain-MuJoCo twin renders
+  too, which the head read 2.3 mm off along this axis in simulation (r2's held-out, `per_parameter.txt`). Ruled out:
+  the principal point (the training renders honour it: `test_probe_data_smoke`'s labels on the rendered silhouettes,
+  IoU > 0.95), the lens model (undistorted right).
+- **Not separated yet:** the twins' own look (plain MuJoCo, rendered at 640 x 480 and resized, a plain table, other
+  light) against the training's (MJWarp at 224 x 168, randomized materials), and these views' poses against the
+  teacher's rollouts. The decisive twin is one in the training's renderer (mjlab, a pod): read right there, the gap is
+  the look (plain MuJoCo's and the real's); wrong there too, these poses are outside the training's (then frames from
+  views like these in the data: the policy's own, DAgger's).
+
 **The calibration's ChArUco board as the target** (`--target charuco`, added 2026-11-28): the object stands centered
 on its middle square (9 x 7 squares of 25 mm: the board's middle is that square's center); the corners it hides are
 not found, each named by the markers beside it, and one its edge pulls off is dropped before the pose is solved again
