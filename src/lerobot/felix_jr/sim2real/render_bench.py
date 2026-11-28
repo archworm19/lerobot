@@ -38,8 +38,11 @@ GEOM_GROUPS = tuple(
 )
 
 
-def camera_cfg(width: int, height: int, data_types: tuple[str, ...] = ("rgb",)) -> Any:
-    """The wrist camera as an mjlab sensor: `data_types` ("rgb", "depth", "segmentation") at `width` x `height`."""
+def camera_cfg(width: int, height: int, data_types: tuple[str, ...] = ("rgb",), shadows: bool = False) -> Any:
+    """The wrist camera as an mjlab sensor: `data_types` ("rgb", "depth", "segmentation") at `width` x `height`.
+
+    `shadows`: the lights cast them (the real frames have soft ones under the object and the fingers).
+    """
     from mjlab.sensor import CameraSensorCfg
 
     return CameraSensorCfg(
@@ -49,7 +52,7 @@ def camera_cfg(width: int, height: int, data_types: tuple[str, ...] = ("rgb",)) 
         height=height,
         data_types=data_types,
         use_textures=True,
-        use_shadows=False,
+        use_shadows=shadows,
         enabled_geom_groups=GEOM_GROUPS,
     )
 

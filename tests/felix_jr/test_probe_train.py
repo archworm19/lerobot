@@ -331,3 +331,27 @@ def test_flagged_frames_are_left_out_and_a_held_object_may_move(tmp_path):
         int(i) for _, idx in loader(tmp_path, 2, True, 0, keep=np.flatnonzero(data.kept)) for i in idx
     )
     assert seen == [0, 1, 3, 5]
+
+
+def test_the_camera_augmentation_keeps_the_frame_and_draws_its_effects():
+    """`camera_augment`: uint8 frames of the same shape back; a grey frame stays near grey (noise, vignetting and JPEG
+    small), its corners no brighter than its centre; an edge comes back softer on average (the blurs); the same
+    generator's draw again gives the same frames."""
+    from lerobot.felix_jr.sim2real.probe_train import camera_augment
+
+    grey = torch.full((16, 168, 224, 3), 128, dtype=torch.uint8)
+    out = camera_augment(grey, torch.Generator().manual_seed(0))
+    assert out.shape == grey.shape and out.dtype == torch.uint8
+    f = out.float()
+    assert abs(f.mean().item() - 128) < 12 and f.std().item() < 20
+    assert (
+        f[:, :10, :10].mean() <= f[:, 79:89, 107:117].mean() + 1
+    )  # (vignetting: the corners darker, if anything)
+
+    edge = torch.zeros(16, 168, 224, 3, dtype=torch.uint8)
+    edge[:, :, 112:] = 255
+    soft = camera_augment(edge, torch.Generator().manual_seed(1)).float()
+    step = (soft[:, 60:108, 113] - soft[:, 60:108, 110]).mean()  # (the jump across the edge, 3 px apart)
+    assert step < 250  # (sharp: 255)
+    again = camera_augment(edge, torch.Generator().manual_seed(1)).float()
+    assert torch.equal(soft, again)

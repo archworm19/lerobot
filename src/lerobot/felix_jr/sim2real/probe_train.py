@@ -343,6 +343,88 @@ def augment(rgb: torch.Tensor, generator: torch.Generator | None = None) -> torc
     return (x.clamp(0, 1) * 255).round().to(torch.uint8)
 
 
+def _gaussian(sigma: torch.Tensor, radius: int = 3) -> torch.Tensor:
+    """(B, 2 * radius + 1) normalized 1-D Gaussian kernels of each `sigma` (px; 0: none)."""
+    t = torch.arange(-radius, radius + 1, device=sigma.device, dtype=torch.float32)
+    k = torch.exp(-0.5 * (t[None] / sigma.clamp(min=1e-3)[:, None]) ** 2)
+    return k / k.sum(dim=1, keepdim=True)
+
+
+def camera_augment(rgb: torch.Tensor, generator: torch.Generator | None = None) -> torch.Tensor:
+    """uint8 frames (B, H, W, 3) through what the real wrist camera does to its frames, in its order, each drawn.
+
+    The optics: a little radial distortion left over after the undistortion (k1 within +-0.02, half the frames),
+    vignetting (the corners down to 0.65-1 of the centre), defocus (a Gaussian, sigma up to 2 px at 448 x 336: the real frames are soft) and now
+    and then motion blur (a short line, 1-5 px, any direction, a fifth of the frames). The sensor: noise growing with
+    the light (shot) on a floor (read). The camera's MJPEG and the server's re-encoding: JPEG at quality 40-95 (four
+    fifths of the frames; `torchvision.io`, on the GPU there). Apply at the recorded size, before `resized` (the real
+    frames are compressed at 640 x 480 before they are undistorted and resized), then `augment` (the colours).
+    """
+    import torchvision
+
+    b, h, w, _ = rgb.shape
+    dev = rgb.device
+
+    def u(lo: float, hi: float, *shape: int) -> torch.Tensor:
+        return lo + (hi - lo) * torch.rand(b, *shape, device=dev, generator=generator)
+
+    def chance(p: float) -> torch.Tensor:
+        return torch.rand(b, device=dev, generator=generator) < p
+
+    x = rgb.permute(0, 3, 1, 2).float() / 255.0  # (B, 3, H, W)
+    ys, xs = torch.meshgrid(
+        torch.linspace(-1, 1, h, device=dev), torch.linspace(-1, 1, w, device=dev), indexing="ij"
+    )
+    r2 = (xs**2 * (w / h) ** 2 + ys**2)[None] / (
+        1 + (w / h) ** 2
+    )  # (1, H, W): 0 at the centre, 1 at a corner
+    k1 = u(-0.02, 0.02) * chance(0.5)
+    scale = 1 + k1[:, None, None] * r2
+    grid = torch.stack([xs[None] * scale, ys[None] * scale], dim=-1)
+    x = nn.functional.grid_sample(x, grid, mode="bilinear", padding_mode="border", align_corners=True)
+    x = x * (1 - u(0.0, 0.35)[:, None, None, None] * r2[:, None])  # vignetting
+    sigma = u(0.0, 2.0) * h / 336
+    k = _gaussian(sigma, radius=5)  # (B, 11): separable, per frame (as groups)
+    rad = k.shape[1] // 2
+    y = x.reshape(1, b * 3, h, w)
+    kx = k.repeat_interleave(3, dim=0)[:, None, None, :]
+    y = nn.functional.conv2d(nn.functional.pad(y, (rad, rad, 0, 0), mode="replicate"), kx, groups=b * 3)
+    y = nn.functional.conv2d(
+        nn.functional.pad(y, (0, 0, rad, rad), mode="replicate"), kx.transpose(2, 3), groups=b * 3
+    )
+    x = y.reshape(b, 3, h, w)
+    moving = chance(0.2)
+    if moving.any():  # (a line kernel: 1-5 px long, any direction)
+        n = int(moving.sum())
+        size = 7
+        t = torch.arange(size, device=dev, dtype=torch.float32) - size // 2
+        angle = u(0.0, torch.pi)[moving]
+        length = u(1.0, 5.0)[moving] * h / 336
+        yy, xx = torch.meshgrid(t, t, indexing="ij")
+        along = xx[None] * torch.cos(angle)[:, None, None] + yy[None] * torch.sin(angle)[:, None, None]
+        across = -xx[None] * torch.sin(angle)[:, None, None] + yy[None] * torch.cos(angle)[:, None, None]
+        line = ((along.abs() <= length[:, None, None] / 2) & (across.abs() <= 0.5)).float()
+        line = line / line.sum(dim=(1, 2), keepdim=True).clamp(min=1.0)
+        z = x[moving].reshape(1, n * 3, h, w)
+        kl = line.repeat_interleave(3, dim=0)[:, None]
+        z = nn.functional.conv2d(nn.functional.pad(z, (3, 3, 3, 3), mode="replicate"), kl, groups=n * 3)
+        x[moving] = z.reshape(n, 3, h, w)
+    shot, read = u(0.0, 0.004)[:, None, None, None], u(0.0, 0.012)[:, None, None, None]
+    noise = torch.randn(x.shape, device=dev, generator=generator)
+    x = x + noise * torch.sqrt(shot * x.clamp(min=0) + read**2)
+    out = (x.clamp(0, 1) * 255).round().to(torch.uint8)
+    compressed = torch.nonzero(chance(0.8)).flatten().tolist()
+    if compressed:  # (one quality a batch: torchvision encodes a list at one quality)
+        quality = int(torch.randint(40, 96, (1,), generator=generator, device=dev).item())
+        frames = [out[i].cpu() if dev.type == "mps" else out[i] for i in compressed]
+        decoded = torchvision.io.decode_jpeg(
+            torchvision.io.encode_jpeg(frames, quality=quality), device="cpu" if dev.type == "mps" else dev
+        )
+        for i, d in zip(compressed, decoded, strict=True):
+            out[i] = d.to(dev)
+    return out.permute(0, 2, 3, 1).contiguous()
+
+
 class FrameBatches(torch.utils.data.Dataset):
     """A `probe_data` folder's frames served a batch at a time.
 
@@ -717,6 +799,7 @@ def train(
     compiled: bool = False,
     max_moved_m: float | None = None,
     max_tilt_deg: float | None = None,
+    camera_augmented: bool = False,
 ) -> dict[str, Any]:
     """The heads trained (the module docstring); returns the metrics.
 
@@ -781,7 +864,12 @@ def train(
             if step >= per_epoch:
                 break
             waited += time.perf_counter() - fetched
-            rgb = resized(frames.to(device, non_blocking=True), size)
+            rgb = frames.to(device, non_blocking=True)
+            if (
+                camera_augmented
+            ):  # (at the recorded size, before the resize: as the real frames are compressed)
+                rgb = camera_augment(rgb)
+            rgb = resized(rgb, size)
             idx = idx.to(device, non_blocking=True)
             target, seen = labels["targets"][idx], labels["visible"][idx]
             prior = prior_z = None
@@ -857,6 +945,7 @@ def train(
                 "batch": batch,
                 "lr": lr,
                 "augment": augmented,
+                "camera_augment": camera_augmented,
             },
         },
         out / "heads.pt",
@@ -883,6 +972,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--heads", choices=sorted(SPECS), default="basic", help="which heads to train")
     parser.add_argument(
         "--augment", action="store_true", help="jitter the training frames' colours (`augment`)"
+    )
+    parser.add_argument(
+        "--camera-augment",
+        action="store_true",
+        help="the training frames through the real camera's optics, noise and JPEG (`camera_augment`)",
     )
     parser.add_argument(
         "--workers", type=int, default=8, help="processes gathering the batches ahead (0: none)"
@@ -947,6 +1041,7 @@ def main(argv: list[str] | None = None) -> None:
         args.compile,
         args.max_moved_m,
         args.max_tilt_deg,
+        args.camera_augment,
     )
     summary = {
         n: {"center_mm": m["center_mm"], "center_mm_not_held": m["center_mm_not_held"]}

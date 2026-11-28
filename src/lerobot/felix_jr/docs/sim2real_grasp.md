@@ -995,6 +995,12 @@ reads the object, not to tune the fit).
    resize's round trip; in the renders, shadows (`camera_cfg(use_shadows=True)`), more varied light and specular
    materials. Scored on the four sessions and their twins against v224; and v448 again (does it recover with the
    augmentations: then the gap is the fine detail's statistics).
+   **Built (2026-11-28):** `probe_train --camera-augment` (`camera_augment`: at the recorded size, before the resize:
+   leftover radial distortion, vignetting, defocus up to 2 px at 448 x 336 (the real frames are soft), motion blur,
+   shot and read noise, JPEG at quality 40-95 (the real path: the camera's MJPEG, the server's JPEG at 95)); `--augment`
+   (colours) was never on for r2 or v224; `probe_data --shadows` (+35 % render time on the CPU). Seen beside real frames:
+   plausible; what it cannot reach: the room past the table (compositing), the object's printed label (the cylinder a
+   mesh for the renderer to texture it).
 2. **The student: D0 and D1** (`student_distillation.md`): the online loop (environment, renders, DINO, the probe, the
    student, the teacher's labels) and the behavior-cloning baseline, in simulation. Not waiting on the look: the
    student reads the probe's estimate (filtered across frames) and proprioception, so every improvement to the probe

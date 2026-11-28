@@ -65,6 +65,7 @@ def record(
     seed: int = 0,
     appearance: bool = False,
     view_noise: dict[str, Any] | None = None,
+    shadows: bool = False,
 ) -> dict[str, Any]:
     """The dataset (the module docstring) written into `out`; returns its summary."""
     from mjlab.rl import MjlabOnPolicyRunner
@@ -73,7 +74,7 @@ def record(
 
     torch.manual_seed(seed)
     settings = json.loads((train_dir / "settings.json").read_text())
-    sensor = camera_cfg(*size, data_types=("rgb", "segmentation"))
+    sensor = camera_cfg(*size, data_types=("rgb", "segmentation"), shadows=shadows)
     env, wrapped = make_video_env(
         settings,
         worlds,
@@ -162,6 +163,7 @@ def record(
         "noise": noise,
         "appearance": appearance,
         "view_noise": view_noise,
+        "shadows": shadows,
         "every": every,
         "seconds": time.perf_counter() - started,
         "visible_share": float((arrays["visible"] > 0).mean()),
@@ -193,6 +195,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--appearance", action="store_true", help="the look randomized (`appearance`)")
+    parser.add_argument("--shadows", action="store_true", help="the lights cast shadows in the frames")
     parser.add_argument(
         "--view-mean",
         type=float,
@@ -233,6 +236,7 @@ def main(argv: list[str] | None = None) -> None:
             "std_m": tuple(args.view_std),
             "joint_std_deg": tuple(args.joint_noise_deg),
         },
+        args.shadows,
     )
     print(json.dumps(summary, indent=1))
 
