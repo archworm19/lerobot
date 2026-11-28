@@ -179,8 +179,12 @@ FINGER_BASE_MM = 694.1  # its base's x: the SO-101's jaws are cut off ahead of i
 # the jaw's end that holds the finger: it clamps the finger's base (its two screw holes, ~4 mm from the base), black,
 # drawn about the finger's last `JAW_HOLDER_MM` with walls `JAW_HOLDER_WALL_MM` thick (the real wrist frames show it
 # under the fingers: 2026-11-28; drawn only: the grasps' fitted contacts are the pads')
-JAW_HOLDER_MM = {"finger_fixed": 8.0, "finger_moving": 12.0}  # (fitted: `JAW_HOLDER_WALL_MM`)
-JAW_HOLDER_WALL_MM = {"finger_fixed": 1.5, "finger_moving": 8.0}
+JAW_HOLDER_MM = {"finger_fixed": 8.0, "finger_moving": 16.0}
+# its walls (mm) past the finger, each side on its own: (outer, inner: the STL's y, the inner the gripping face's
+# side, negative stopping short of it; then the thickness, the STL's z, each side). Fitted to the real wrist frames: the
+# length and the thickness by the dark pixels under each finger (`scratch/fit_holder2.py`), the inner side by eye (the
+# real fingers' dark gripping edge counts as dark too): 2026-11-28
+JAW_HOLDER_WALL_MM = {"finger_fixed": (2.0, -6.0, 2.0, 2.0), "finger_moving": (4.0, 0.0, 4.0, 4.0)}
 JAW_HOLDER_RGBA = (0.06, 0.06, 0.06, 1.0)
 # the SO-101's meshes that hold its jaw tips, by body (the fixed jaw is part of the gripper's frame)
 JAW_MESHES = {"gripper": "wrist_roll_follower_so101_v1", "moving_jaw_so101_v1": "moving_jaw_so101_v1"}
@@ -292,9 +296,9 @@ def _cut_jaw(spec: "mujoco.MjSpec", body: str, body_from_finger: np.ndarray) -> 
 def _jaw_holder(spec: "mujoco.MjSpec", body: str, body_from_finger: np.ndarray, stl: Path, name: str) -> None:
     """The jaw's end that holds the finger (`JAW_HOLDER_MM`), a black box about the finger's base, on `body`: drawn."""
     v = _read_stl(stl).reshape(-1, 3)  # (mm, the STL's frame)
-    wall = JAW_HOLDER_WALL_MM[name]
-    lo = np.array([FINGER_BASE_MM - JAW_HOLDER_MM[name], v[:, 1].min() - wall, v[:, 2].min() - wall])
-    hi = np.array([FINGER_BASE_MM + wall, v[:, 1].max() + wall, v[:, 2].max() + wall])
+    y_lo, y_hi, z_lo, z_hi = JAW_HOLDER_WALL_MM[name]
+    lo = np.array([FINGER_BASE_MM - JAW_HOLDER_MM[name], v[:, 1].min() - y_lo, v[:, 2].min() - z_lo])
+    hi = np.array([FINGER_BASE_MM + 1.5, v[:, 1].max() + y_hi, v[:, 2].max() + z_hi])
     pose = body_from_finger.copy()  # (the STL's axes, in meters)
     pose[:3, 3] = (body_from_finger @ np.r_[(lo + hi) / 2000.0, 1.0])[:3]
     pos, quat = _pos_quat(pose)

@@ -1004,10 +1004,13 @@ reads the object, not to tune the fit).
    **The jaws' ends that hold the fingers (2026-11-28):** the real wrist frames show black plastic under both fingers
    (the jaws clamping the fingers' bases, through the two screw holes ~4 mm from it); the simulator had cut the
    SO-101's jaws off at the fingers' base, so only the white fingers showed. Now a black box on each jaw about its
-   finger's base (`robot.JAW_HOLDER_MM`, `JAW_HOLDER_WALL_MM`; drawn only, the grasps' contacts unchanged), its size
-   fitted to the dark pixels under each finger in 30 real frames (`scratch/fit_holder.py`): the fixed jaw 8 mm with 1.5
-   mm walls (IoU 0.49), the moving jaw 12 mm with 8 mm (0.32: its real shape is not a box). v224 and earlier were
-   trained without them.
+   finger's base (`robot.JAW_HOLDER_MM`, `JAW_HOLDER_WALL_MM`; drawn only, the grasps' contacts unchanged), each side
+   of it on its own: the length and the thickness fitted to the dark pixels under each finger in real frames
+   (`scratch/fit_holder2.py`; half held out), the inner side (toward the other finger) by eye, the real fingers' dark
+   gripping edge counting as dark too. The fixed jaw: 8 mm, walls outer 2 / inner -6 (short of the gripping face) /
+   thickness 2; the moving: 16 mm, 4 / 0 / 4 (its real shape is not a box: IoU ~0.35, the fixed ~0.5). A first fit with
+   the walls alike on every side put the moving jaw's block between the fingers. v224 and earlier were trained without
+   them.
 2. **The student: D0 and D1** (`student_distillation.md`): the online loop (environment, renders, DINO, the probe, the
    student, the teacher's labels) and the behavior-cloning baseline, in simulation. Not waiting on the look: the
    student reads the probe's estimate (filtered across frames) and proprioception, so every improvement to the probe
