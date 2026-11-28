@@ -897,8 +897,15 @@ python -m lerobot.felix_jr.sim2real.probe_train --train <data>/views448 --test <
 python -m lerobot.felix_jr.sim2real.probe_train ... --size 448 336 --batch 256 --out <out>/v448
 ```
 
-Then at home: `probe_twin` (`--size 448 336`) and `scratch/twin_eval.py` (the views' share), `probe_session --evaluate
-probe2_cyl50 probe3_cyl50_sheet` (all of it), against r2.
+Then at home: `probe_twin` (`--size 448 336`) and `scratch/twin_eval.py` (the views' share), `probe_session --evaluate`
+(all of it), against r2.
+
+**The real sessions, split (2026-11-28).** Nothing real is trained on, but the bias was diagnosed and the data pool's
+offsets were set on the 50 x 115 mm cylinder's sessions: **development**, `probe2_cyl50` (the board) and
+`probe3_cyl50_sheet`, for diagnosis and choices. **Test**, `probe1_cyl45_sheet` (45 x 145 mm) and `probe1_cy37_sheet`
+(37 x 70 mm; recorded 2026-11-28, used for nothing yet: 16 of 16 frames see the sheet at every spot, the truth within
+1.0-4.0 mm across a spot's frames, the head's fit 12-18 mm off): scored only to compare finished candidates (r2, the
+224 and 448 heads), nothing tuned on them.
 
 **The calibration's ChArUco board as the target** (`--target charuco`, added 2026-11-28): the object stands centered
 on its middle square (9 x 7 squares of 25 mm: the board's middle is that square's center); the corners it hides are
