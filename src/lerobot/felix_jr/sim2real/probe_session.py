@@ -4,7 +4,7 @@
 there), and `--evaluate` scores any heads on its frames afterwards, on the Mac: a fixed real test set.
 
   uv run --extra felix_jr --extra felix_jr_sim --extra pyzmq-dep python -m lerobot.felix_jr.sim2real.probe_session \
-      <name> --object pyri 45 130 [--spots 6] [--target sheet|charuco] [--sheet-scale 1.0] [--note "..."]
+      <name> --object pyri 45 130 [--spots 6 | --spot X Y ...] [--target sheet|charuco] [--sheet-scale 1.0] [--note "..."]
       [--live <heads.pt> [--live-head iter3_separate]]
 
   uv run --extra felix_jr_sim python -m lerobot.felix_jr.sim2real.probe_session --evaluate <name> [<name> ...] \
@@ -615,7 +615,11 @@ def record_session(args: argparse.Namespace) -> None:
         h.restore(pickle.loads(state.read_bytes()))  # nosec B301: this session's own state
     table = h.call("table_height", h.call("capture"))
     table_z = check_table(table.h, h.model.floor_z)
-    spots = placement.placement_spots(h.model, item.diameter / 2, item.height, table_z, ARM, n=args.spots)
+    spots = (
+        [(float(x), float(y)) for x, y in args.spot]
+        if args.spot
+        else placement.placement_spots(h.model, item.diameter / 2, item.height, table_z, ARM, n=args.spots)
+    )
     print(f"table at {100 * table_z:.1f} cm; spots: " + "; ".join(f"({x:+.3f}, {y:+.3f})" for x, y in spots))
     done = {r.spot for r in records if r.outcome == "done"}
     try:
@@ -943,7 +947,15 @@ def main(argv: list[str] | None = None) -> None:
         help="the session (a folder under harness/scratch/sessions/); several with --evaluate",
     )
     parser.add_argument("--object", nargs=3, metavar=("LABEL", "DIAMETER_MM", "HEIGHT_MM"))
-    parser.add_argument("--spots", type=int, default=6)
+    parser.add_argument("--spots", type=int, default=6, help="how many spots placement_spots picks")
+    parser.add_argument(
+        "--spot",
+        nargs=2,
+        type=float,
+        action="append",
+        metavar=("X", "Y"),
+        help="a spot of your own (root frame, m: -x away from the robot, +y to its right), in place of --spots; again: more",
+    )
     parser.add_argument("--sheet-scale", type=float, default=1.0, help="the printed bar's length / 100 mm")
     parser.add_argument(
         "--target",
