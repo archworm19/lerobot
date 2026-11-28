@@ -16,7 +16,15 @@ according to the condition; everything else (physics, rewards, the success check
 - `matched_noise`: the truth plus noise as large and as correlated in time as the probe's errors (each axis of the
   pinch frame, the axis's components, the size: a first-order autoregression whose spread and step-to-step
   correlation are measured on the `probe` condition's own steps; it runs first);
-- `probe_smoothed`: the probe's estimate averaged over steps in the root frame (an exponential average, `SMOOTH`).
+- `probe_smoothed`: the probe's estimate averaged over steps in the root frame (an exponential average, `SMOOTH`);
+- `probe_mean`: the running mean of the probe's estimates in the root frame while the object stands (restarted at the
+  episode's start and while it is held: `student_train`'s filter);
+- `student`: `student_train`'s student (`--student`) drives, given the probe's estimate as it was trained (filtered or
+  not), its probe the student's own unless `--heads`/`--head` say otherwise.
+
+A prior head (`refine_heads`) starts from the head camera's fit, simulated: the truth plus `head_prior.HeadErrors`,
+drawn at each episode's reset and kept in the root frame. The frames are resized to the head's size (`--size`: what
+is rendered).
 
 The frame a step's estimate comes from is rendered at the end of the step before, after any reset: the same delay
 as the true pose's. Reports per condition: held at the end and at any point, by start pool; how the episodes ended
@@ -38,13 +46,32 @@ import torch
 from . import mjlab_object as obj, mjlab_task as task
 from .mjlab_object import rotate, rotate_inverse
 from .pool_reset import pool_reset
-from .probe_train import PRIOR_KINDS, decode, dinov2_small, features, head_inputs, load_heads
+from .probe_train import (
+    PRIOR_KINDS,
+    decode,
+    dinov2_small,
+    features,
+    head_inputs,
+    load_heads,
+    resized,
+    run_head,
+    standardize,
+)
 from .refine import HELD_FRACTION
 from .render_bench import SENSOR, camera_cfg
 from .start_pool import POOLS
 from .videos import make_video_env
 
-CONDITIONS = ("truth", "truth_path", "probe", "probe_frozen", "matched_noise", "probe_smoothed")
+CONDITIONS = (
+    "truth",
+    "truth_path",
+    "probe",
+    "probe_frozen",
+    "matched_noise",
+    "probe_smoothed",
+    "probe_mean",
+    "student",
+)
 OBJECT_TERMS = ("object_in_root", "object_in_pinch", "object_size")
 SMOOTH = 0.5  # `probe_smoothed`: the new estimate's weight each step
 # `matched_noise`'s columns (center 3, axis 3, radius, height) by name, to add its noise to some inputs only
@@ -60,16 +87,24 @@ class Probe:
         if head not in trained:
             raise ValueError(f"no head {head!r} in {heads} (there are {sorted(trained)})")
         self.head, self.spec = trained[head], specs[head]
-        if self.spec.kind in PRIOR_KINDS:
-            raise NotImplementedError(
-                f"{head!r} corrects a prior: the closed loop has no head camera estimate yet"
-            )
+        self.uses_prior = (
+            self.spec.kind in PRIOR_KINDS
+        )  # (its prior: the head camera's simulated fit, `Inputs`)
         self.dino = dinov2_small(device, hub)
 
     @torch.no_grad()
-    def __call__(self, rgb: torch.Tensor) -> dict[str, torch.Tensor]:
-        """Center (N, 3), axis (N, 3), size (N, 2) in the pinch frame (m), in_view (N,), from frames (N, H, W, 3)."""
-        feats = features(self.dino, rgb, self.spec.blocks)
+    def __call__(self, rgb: torch.Tensor, prior: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
+        """Center (N, 3), axis (N, 3), size (N, 2) in the pinch frame (m), in_view (N,), from frames (N, H, W, 3).
+
+        The frames resized to the head's size; a prior head given `prior` (N, 8: the cylinder, pinch frame).
+        """
+        feats = features(self.dino, resized(rgb, self.spec.size), self.spec.blocks)
+        if self.uses_prior:
+            if prior is None:
+                raise ValueError("this head corrects a prior: none given")
+            return decode(
+                run_head(self.head, self.spec, feats, standardize(prior, self.scale), prior), self.scale
+            )
         return decode(self.head(*head_inputs(feats, self.spec)), self.scale)
 
 
@@ -122,6 +157,13 @@ class Inputs:
             self.rho = torch.tensor(matched["rho"], device=dev)
             self.noise = self.sigma * torch.randn(n, 8, device=dev)
         self.last: dict[str, torch.Tensor] | None = None  # the probe's raw estimate this step
+        # a prior head's prior: the head camera's fit, drawn at each episode's reset (the truth plus `HeadErrors`, as
+        # in training), kept in the root frame (N, 8: centre, axis, radius, height)
+        self.prior_root = torch.zeros(n, 8, device=dev)
+        self.generator = np.random.default_rng(0)
+        # `probe_mean`: the running mean of the estimates in the root frame while the object stands (N, 8; counts)
+        self.total = torch.zeros(n, 8, device=dev)
+        self.count = torch.zeros(n, device=dev)
 
     def __call__(self, fresh: torch.Tensor) -> dict[str, torch.Tensor] | None:
         """The object inputs for this step (None: leave the observation as it is); `fresh`: worlds just reset."""
@@ -150,7 +192,11 @@ class Inputs:
                 "object_size": size,
             }
         assert self.probe is not None
-        est = self.probe(env.scene.sensors[SENSOR].data.rgb)
+        rgb = env.scene.sensors[SENSOR].data.rgb
+        if getattr(self.probe, "uses_prior", False):
+            est = self.probe(rgb, self._prior(fresh, pos, quat))
+        else:
+            est = self.probe(rgb)
         self.last = est
         seen = est["in_view"]
         new_root = _to_root(pos, quat, est["center"], est["axis"])
@@ -170,6 +216,23 @@ class Inputs:
                     blend[:, None], SMOOTH * est["size"] + (1 - SMOOTH) * self.size, est["size"]
                 ),
             )
+        elif c == "probe_mean":
+            # (the running mean of the estimates while the object stands; reset at the episode's start and while it is
+            # held, when it moves with the jaws: then each frame's own; the grasp is the simulator's `held`)
+            holding = task.held(env, cyl) > 0
+            restart = fresh | holding
+            self.total = torch.where(restart[:, None], torch.zeros_like(self.total), self.total)
+            self.count = torch.where(restart, torch.zeros_like(self.count), self.count)
+            now = torch.cat([new_root, est["size"]], dim=1)
+            standing = ~holding
+            self.total = self.total + torch.where(standing[:, None], now, torch.zeros_like(now))
+            self.count = self.count + standing.float()
+            mean = self.total / self.count.clamp(min=1)[:, None]
+            mean[:, 3:6] = torch.nn.functional.normalize(mean[:, 3:6], dim=1)
+            averaged = torch.where(standing[:, None], mean, now)
+            new_root = averaged[:, :6]
+            est = dict(est, size=averaged[:, 6:8])
+            take = torch.ones_like(fresh)
         else:
             raise ValueError(f"no condition {c!r} (there are {CONDITIONS})")
         self.root = torch.where(take[:, None], new_root, self.root)
@@ -180,6 +243,33 @@ class Inputs:
             "object_in_pinch": _to_pinch(pos, quat, self.root),
             "object_size": self.size.clone(),
         }
+
+    def _prior(self, fresh: torch.Tensor, pos: torch.Tensor, quat: torch.Tensor) -> torch.Tensor:
+        """The head camera's simulated fit for each world, in this step's pinch frame (N, 8); drawn again at a reset."""
+        from .head_prior import UP, HeadErrors, episode_errors
+
+        k = int(fresh.sum())
+        if k:
+            err = episode_errors(1, k, HeadErrors(), self.generator)
+            dev = self.prior_root.device
+            truth = self.cyl.in_root(self.env)[fresh]
+            size = self.cyl.size(self.env)[fresh]
+            weak = torch.as_tensor(err.weak[0], device=dev)
+            mean_size = size.mean(dim=0, keepdim=True).expand_as(size)
+            radius = torch.where(
+                weak, mean_size[:, 0], size[:, 0] + torch.as_tensor(err.d_radius[0], device=dev)
+            )
+            height = torch.where(
+                weak, mean_size[:, 1], size[:, 1] + torch.as_tensor(err.d_height[0], device=dev)
+            )
+            centre = truth[:, :3] + torch.as_tensor(err.offset[0], device=dev, dtype=truth.dtype)
+            up = torch.as_tensor(UP, device=dev, dtype=truth.dtype).expand(k, 3)
+            self.prior_root[fresh] = torch.cat(
+                [centre, up, radius.clamp(min=0.004)[:, None], height.clamp(min=0.02)[:, None]], dim=1
+            ).float()
+        r = self.prior_root
+        pinch = _to_pinch(pos, quat, r[:, :6])
+        return torch.cat([pinch, r[:, 6:8]], dim=1)
 
 
 FILM_COLUMNS = 4
@@ -465,6 +555,16 @@ def _error_report(
     return rep
 
 
+def _student_policy(student: Any) -> Any:
+    """The student as the loop's policy: its action from the actor's observation (the object's columns replaced)."""
+
+    def act(obs: Any) -> torch.Tensor:
+        with torch.no_grad():
+            return student(obs["actor"].float())
+
+    return act
+
+
 def main(argv: list[str] | None = None) -> None:
     """The command line (the module docstring)."""
     from mjlab.rl import MjlabOnPolicyRunner
@@ -475,7 +575,15 @@ def main(argv: list[str] | None = None) -> None:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("train_dir", type=Path)
-    parser.add_argument("--heads", type=Path, required=True)
+    parser.add_argument(
+        "--heads", type=Path, default=None, help="the probe (default: the student's, with --student)"
+    )
+    parser.add_argument(
+        "--student",
+        type=Path,
+        default=None,
+        help="`student_train`'s student.pt: the `student` condition's policy",
+    )
     parser.add_argument("--pool", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--checkpoint", default="model_final.pt")
@@ -484,7 +592,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--size", type=int, nargs=2, default=[224, 168], metavar=("W", "H"))
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--hub", type=Path, default=None)
-    parser.add_argument("--head", default="attention", help="which of the heads.pt's heads to use")
+    parser.add_argument(
+        "--head", default=None, help="which of the heads.pt's heads to use (default: attention)"
+    )
     parser.add_argument("--appearance", action="store_true", help="the look randomized (`appearance`)")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--steps", type=int, default=None, help="cap the episodes (a check; default: whole)")
@@ -506,6 +616,18 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--film-conditions", nargs="+", default=["truth", "probe"])
     args = parser.parse_args(argv)
+    student = student_info = None
+    if args.student is not None:
+        from .student_train import load_student
+
+        student, student_info = load_student(args.student, args.device)
+        args.heads = args.heads or Path(student_info["heads"])
+        args.head = args.head or student_info["head"]
+    if "student" in args.conditions and student is None:
+        parser.error("the student condition needs --student")
+    if args.heads is None:
+        parser.error("--heads (or --student)")
+    args.head = args.head or "attention"
     settings = json.loads((args.train_dir / "settings.json").read_text())
     env, wrapped = make_video_env(
         settings,
@@ -523,7 +645,7 @@ def main(argv: list[str] | None = None) -> None:
         if args.matched_from
         else None
     )
-    needs_probe = any(c.startswith("probe") for c in args.conditions) or (
+    needs_probe = any(c.startswith("probe") or c == "student" for c in args.conditions) or (
         given is None and ("matched_noise" in args.conditions or args.matched_sets)
     )
     probe = Probe(args.heads, args.device, args.hub, args.head) if needs_probe else None
@@ -543,6 +665,11 @@ def main(argv: list[str] | None = None) -> None:
     for c in order:
         started = time.perf_counter()
         kind, cols = ("matched_noise", sets[c]) if c in sets else (c, tuple(COLUMNS))
+        drive = policy
+        if kind == "student":  # (the student's own inputs: the probe's estimate, filtered as it was trained)
+            assert student is not None and student_info is not None
+            kind = "probe_mean" if student_info.get("filter") == "mean" else "probe"
+            drive = _student_policy(student)
         matched = None
         if kind == "matched_noise":
             matched = given or results.get("probe", {}).get("probe_error", {}).get("matched")
@@ -555,7 +682,7 @@ def main(argv: list[str] | None = None) -> None:
             r = run(
                 env,
                 wrapped,
-                policy,
+                drive,
                 Inputs(kind, env, probe, noise_m, matched, cols),
                 args.seed,
                 args.steps,

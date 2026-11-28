@@ -63,7 +63,7 @@ def test_a_true_estimate_comes_back_true_through_the_root_frame(tmp_path):
     gripper's live pose: a probe telling the truth gives the truth, live and frozen before the arm moves."""
     env = _env(tmp_path)
     cyl = obj.of(env)
-    for condition in ("probe", "probe_smoothed", "probe_frozen"):
+    for condition in ("probe", "probe_smoothed", "probe_frozen", "probe_mean"):
         inputs = Inputs(condition, env, TruthProbe(env), noise_m=0.0)
         fresh = torch.ones(2, dtype=torch.bool)
         for _ in range(2):
@@ -71,3 +71,33 @@ def test_a_true_estimate_comes_back_true_through_the_root_frame(tmp_path):
             assert torch.allclose(new["object_in_pinch"], cyl.in_pinch(env), atol=1e-5), condition
             assert torch.allclose(new["object_in_root"], cyl.in_root(env), atol=1e-5), condition
             fresh = torch.zeros(2, dtype=torch.bool)
+
+
+class PriorProbe:
+    """A prior head stand-in: it returns its prior (the head camera's simulated fit) as its estimate."""
+
+    uses_prior = True
+
+    def __call__(self, rgb, prior):
+        return {
+            "center": prior[:, :3],
+            "axis": prior[:, 3:6],
+            "size": prior[:, 6:8],
+            "in_view": torch.ones(len(prior), dtype=bool),
+        }
+
+
+def test_a_prior_head_gets_the_head_camera_s_fit_drawn_at_the_reset_and_kept(tmp_path):
+    """The simulated head fit: near the truth (`HeadErrors`: a few cm at most), upright, drawn at a reset and the same
+    in the root frame while the arm moves (only a reset draws again)."""
+    env = _env(tmp_path)
+    cyl = obj.of(env)
+    inputs = Inputs("probe", env, PriorProbe(), noise_m=0.0)
+    first = inputs(torch.ones(2, dtype=torch.bool))["object_in_root"]
+    assert (torch.linalg.norm(first[:, :3] - cyl.in_root(env)[:, :3], dim=1) < 0.16).all()
+    assert torch.allclose(first[:, 3:6], torch.tensor([0.0, 0.0, 1.0]).expand(2, 3), atol=1e-5)
+    env.step(0.3 * torch.ones(2, env.action_manager.total_action_dim))
+    again = inputs(torch.zeros(2, dtype=torch.bool))["object_in_root"]
+    assert torch.allclose(again, first, atol=1e-5)
+    redrawn = inputs(torch.ones(2, dtype=torch.bool))["object_in_root"]
+    assert not torch.allclose(redrawn[:, :3], first[:, :3], atol=1e-6)

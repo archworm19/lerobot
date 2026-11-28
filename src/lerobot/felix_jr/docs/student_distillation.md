@@ -20,8 +20,11 @@ head camera's simulated fit), its estimate optionally filtered over each run (`-
 base frame, reset when grasped), put in the actor's object columns (pinch and base frames, the size), the teacher's
 actor as the start (`load_teacher`: rebuilt from its checkpoint, the normalizer and the MLP: it gives the teacher's
 recorded actions to 2e-12), the squared error weighted by 1/std^2. Reported: the teacher with its own inputs (the
-floor), the teacher with the probe's estimate (the start), the student. Next: (c) the student in `probe_loop`'s closed
-loop.
+floor), the teacher with the probe's estimate (the start), the student. **Step (c), built (2026-11-28):** `probe_loop --student <student.pt>`: the `student` condition (the student drives,
+given the probe's estimate as it was trained: `probe_mean`, the running mean, or `probe`), beside the teacher's
+conditions; the probe a prior head now too (the head camera's fit simulated at each episode's reset: the truth plus
+`HeadErrors`, kept in the root frame), the frames resized to the head's size. The comparison: the teacher with the
+truth, the teacher with the probe's filtered estimate (`probe_mean`), the student with the same.
 
 **Two students, in order (decided 2026-11-28):** first the teacher's own actor with its object columns (14 of its 42
 inputs: `object_in_root`, `object_in_pinch`, `object_size`) filled from the probe's estimate, started from the teacher's
