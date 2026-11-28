@@ -18,7 +18,7 @@ spot (`placement.placement_spots`: where the arm reaches the object from the sid
    (`fit_cylinder`: the prior, as in a pick), and finds the sheet in the same capture (the head's own truth: its
    calibration against the wrist's).
 2. **The views planned** (`VIEWS`: around the best side grasp's attack point, `grasp_candidates`; the attack pool's
-   kind of misses: 3-12 cm back, a centimeter or two across and up, turned 12-20 deg about the object), each solved
+   kind of misses: 3-8 cm back, a centimeter across and up, turned 12-15 deg about the object), each solved
    and checked as an attack point is (`grasping.view_poses`: reach, joint margins, the wrist camera clear of the
    table, the arm and its fingertips 1.5 cm clear of the fitted object all along); the whole path in the simulator
    (`check_collisions`: the arm into itself or the table).
@@ -86,24 +86,26 @@ class View:
     yaw_deg: float = 0.0
 
 
-# far to near, side to side: 16 poses (the attack point is 5 cm back)
+# far to near, side to side: 16 poses, most between the attack point (5 cm back: the object 6-9 cm from the jaws) and
+# the grasp, where the policy works and the probe was trained (its frames past 12 cm few: probe2_cyl50's 8-12 cm back
+# views put the object 13-17 cm off, and the head erred there on the simulator's own render of the view too)
 VIEWS: tuple[View, ...] = (
-    View(0.12),
-    View(0.12, yaw_deg=20.0),
-    View(0.12, yaw_deg=-20.0),
-    View(0.08, across=-0.015),
     View(0.08),
-    View(0.08, across=0.015),
-    View(0.08, up=0.015),
-    View(0.08, up=-0.01),
+    View(0.08, yaw_deg=15.0),
+    View(0.065, across=-0.01),
+    View(0.065),
+    View(0.065, across=0.01),
     View(0.05, yaw_deg=-12.0),
     View(0.05, across=-0.01),
     View(0.05),
     View(0.05, across=0.01),
     View(0.05, yaw_deg=12.0),
-    View(0.03, across=0.008),
+    View(0.04, across=0.008),
+    View(0.04),
+    View(0.04, up=0.01),
+    View(0.03, across=-0.006),
     View(0.03),
-    View(0.03, across=-0.008),
+    View(0.03, across=0.006),
 )
 
 

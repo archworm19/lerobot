@@ -811,10 +811,15 @@ pickled as `__main__`'s.)
   along. The running mean inherits the bias (a common error does not average out): 47 mm.
 - **What the person saw** (the live view): poor far, closer to the head's fit near (it moves the prior 14 mm near,
   59 far), the running mean always poor.
-- **Not yet separated:** the checkerboard under and around the object (never in simulation) against the sim-to-real
-  gap in general. Next: spots on the target sheet (plain around the object), and the simulator rendered at a real
-  frame's joints with the object at its truth (the same view twice: if the head is right on the render and wrong on
-  the frame, the gap is the look).
+- **The same view twice** (the simulator rendered at each real frame's joints, the cylinder at its truth on the true
+  table, plain MuJoCo, through the same pinhole; a scratch script, `sim2real/scratch/twin.py`): the renders line up
+  with the frames (the fingers, the object's place and size), and **the head is biased on them too, half as much**:
+  along the gripper's axis -7 / -17 / -35 mm at 6-9 / 9-13 / 13+ cm (the real frames -15 / -22 / -64), median 18 mm
+  (real 28), from the truth or the head's prior alike. So the far views are mostly outside what the probe learned:
+  its training frames past 12 cm were few (59; 20 mm in simulation there), the teacher's episodes starting at the
+  attack point. **The views moved in** (3-8 cm back, most between the attack point and the grasp). Where the policy
+  works (6-9 cm, 5 frames only) the real frames are ~8 mm worse than their renders: the look's share, the board's
+  checkerboard among it; the target sheet's spots (plain around the object) are next.
 
 **The calibration's ChArUco board as the target** (`--target charuco`, added 2026-11-28): the object stands centered
 on its middle square (9 x 7 squares of 25 mm: the board's middle is that square's center); the corners it hides are
