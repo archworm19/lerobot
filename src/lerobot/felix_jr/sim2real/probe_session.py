@@ -4,7 +4,7 @@
 there), and `--evaluate` scores any heads on its frames afterwards, on the Mac: a fixed real test set.
 
   uv run --extra felix_jr --extra felix_jr_sim --extra pyzmq-dep python -m lerobot.felix_jr.sim2real.probe_session \
-      <name> --object pyri 45 130 [--spots 6] [--sheet-scale 1.0] [--note "lip balm beside it"] [--endpoint ...]
+      <name> --object pyri 45 130 [--spots 6] [--target sheet|charuco] [--sheet-scale 1.0] [--note "..."]
 
   uv run --extra felix_jr_sim python -m lerobot.felix_jr.sim2real.probe_session --evaluate <name> [<name> ...] \
       --heads <heads.pt> [--heads ...] --out <dir> [--priors 12]
@@ -143,6 +143,7 @@ class Placement:
     item: Item
     sheet_scale: float
     note: str = ""
+    target: str = "sheet"  # what the object stands on (`target_sheet.TARGETS`)
     # the head's fit: bottom center (root), axis, radius, height
     head_fit: tuple[np.ndarray, np.ndarray, float, float] | None = None
     root_from_sheet_head: np.ndarray | None = None  # the sheet from the head's capture (None: not seen)
@@ -211,11 +212,11 @@ class Truth:
     rms_px: float
 
 
-def frame_truth(view: Any, item: Item, scale: float) -> Truth | None:
-    """A wrist frame's truth from the sheet it sees (None if it does not)."""
+def frame_truth(view: Any, item: Item, scale: float, target: str = "sheet") -> Truth | None:
+    """A wrist frame's truth from the target it sees (None if it does not)."""
     cam = view.camera
-    seen = target_sheet.detect(
-        np.asarray(view.color), cam.matrix(), np.asarray(cam.coeffs), cam.model == "fisheye", scale
+    seen = target_sheet.detect_target(
+        target, np.asarray(view.color), cam.matrix(), np.asarray(cam.coeffs), cam.model == "fisheye", scale
     )
     if seen is None:
         return None
@@ -238,7 +239,9 @@ def spread_mm(points: np.ndarray) -> float:
 
 def quick_check(placement: Placement) -> str:
     """What the session prints after a spot: frames that see the sheet, the truth's spread across them, the head's."""
-    truths = [frame_truth(v, placement.item, placement.sheet_scale) for v in placement.views]
+    truths = [
+        frame_truth(v, placement.item, placement.sheet_scale, placement.target) for v in placement.views
+    ]
     seen = [t for t in truths if t is not None]
     text = f"{len(seen)} of {len(truths)} frames see the sheet"
     if len(seen) >= 2:
@@ -265,6 +268,7 @@ def run_placement(
     max_vel: float,
     assume_estimate: bool,
     ask: Callable[[str], str] = input,
+    stands_on: str = "sheet",
 ) -> Placement | None:
     """One spot (the module docstring); its record, or None if the person stopped at the placing."""
     from lerobot.felix_jr.harness import api, grasping
@@ -275,15 +279,20 @@ def run_placement(
     from .robot_session import fit_marks
 
     radius = item.diameter / 2
-    record = Placement(spot, xy, item, sheet_scale, note, time=time.time())
+    record = Placement(spot, xy, item, sheet_scale, note, stands_on, time=time.time())
     capture = h.call(
-        "place_object", xy[0], xy[1], item.diameter, item.height, f"spot {spot}: the sheet's ticks"
+        "place_object",
+        xy[0],
+        xy[1],
+        item.diameter,
+        item.height,
+        f"spot {spot}: " + ("the board's middle square" if stands_on == "charuco" else "the sheet's ticks"),
     )
     if capture is None:
         return None
     scene = capture.scene
     k_head = np.array([[scene.fx, 0.0, scene.ppx], [0.0, scene.fy, scene.ppy], [0.0, 0.0, 1.0]])
-    seen = target_sheet.detect(scene.color, k_head, scale=sheet_scale)
+    seen = target_sheet.detect_target(stands_on, scene.color, k_head, scale=sheet_scale)
     if seen is not None:
         record.root_from_sheet_head = capture.x_root_camera @ seen.camera_from_sheet
     if assume_estimate:
@@ -377,13 +386,18 @@ def record_session(args: argparse.Namespace) -> None:
     records = load(args.name) if path.is_file() else []
     if records and any(r.item != item for r in records):
         raise SystemExit(f"{path} has another object ({records[0].item}): a new session")
+    under = (
+        "the calibration's ChArUco board (9 x 7, 25 mm), the object centered on its middle square"
+        if args.target == "charuco"
+        else f"the sheet printed for it, its bar {100 * args.sheet_scale:.1f} mm"
+    )
     answer = input(
-        f"the object: {item.label}, {1000 * item.diameter:.0f} mm across, {1000 * item.height:.0f} mm tall; the sheet "
-        f"printed for it, its bar {100 * args.sheet_scale:.1f} mm. Right? [y/N] "
+        f"the object: {item.label}, {1000 * item.diameter:.0f} mm across, {1000 * item.height:.0f} mm tall; "
+        f"on {under}. Right? [y/N] "
     )
     if not answer.strip().lower().startswith("y"):
         raise SystemExit(
-            "stopped: --object LABEL DIAMETER_MM HEIGHT_MM, --sheet-scale (the bar's length / 100 mm)"
+            "stopped: --object LABEL DIAMETER_MM HEIGHT_MM, --target, --sheet-scale (the bar's length / 100 mm)"
         )
     h = api.Harness(endpoint=args.endpoint)
     state = folder / "workspace.pkl"
@@ -400,7 +414,16 @@ def record_session(args: argparse.Namespace) -> None:
                 continue
             print(f"\n=== spot {k} of {len(spots)} ===")
             record = run_placement(
-                h, item, k, xy, table_z, args.sheet_scale, args.note, args.max_vel, args.assume_estimate
+                h,
+                item,
+                k,
+                xy,
+                table_z,
+                args.sheet_scale,
+                args.note,
+                args.max_vel,
+                args.assume_estimate,
+                stands_on=args.target,
             )
             state.write_bytes(pickle.dumps(h.state()))
             if record is None:
@@ -431,7 +454,7 @@ def frames_of(records: Sequence[Placement]) -> tuple[list[Frame], int]:
     out, missed = [], 0
     for i, r in enumerate(records):
         for label, view in zip(r.labels, r.views, strict=True):
-            t = frame_truth(view, r.item, r.sheet_scale)
+            t = frame_truth(view, r.item, r.sheet_scale, r.target)
             if t is None:
                 missed += 1
             else:
@@ -708,6 +731,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--object", nargs=3, metavar=("LABEL", "DIAMETER_MM", "HEIGHT_MM"))
     parser.add_argument("--spots", type=int, default=6)
     parser.add_argument("--sheet-scale", type=float, default=1.0, help="the printed bar's length / 100 mm")
+    parser.add_argument(
+        "--target",
+        choices=("sheet", "charuco"),
+        default="sheet",
+        help="what the object stands on: the target sheet, or the calibration's ChArUco board (on its middle square)",
+    )
     parser.add_argument(
         "--note", default="", help="what is different about these spots (a distractor, the light)"
     )

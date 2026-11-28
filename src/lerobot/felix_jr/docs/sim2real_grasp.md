@@ -790,6 +790,14 @@ a spot) for the real gain curve; the running mean over a spot's frames against t
 remove); without a head, the head's fit against the truth (the real prior: what `HeadErrors` should be) and the
 truth's spread across a spot's frames (the arm and the mount). A sheet a spot: the estimate red, the truth blue.
 
+**The calibration's ChArUco board as the target** (`--target charuco`, added 2026-11-28): the object stands centered
+on its middle square (9 x 7 squares of 25 mm: the board's middle is that square's center); the corners it hides are
+not found, each named by the markers beside it, and one its edge pulls off is dropped before the pose is solved again
+(on synthetic renders with the object drawn over the middle, within 1 mm). The cost: a checkerboard under and around
+the object, which the simulator never showed (its tables: wood, planks, mottled, woven, speckled, plain); the sheet
+keeps its markers 6-13 cm away. A plain checkerboard does not work: it is found whole or not at all (the object
+hides its middle), and reads two ways when symmetric.
+
 **The run book:**
 
 1. Print the sheets at 100 % (`target_sheet --diameter-mm D --label L --out ...`; pyri 45 mm and feno 53 mm are in

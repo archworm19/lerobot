@@ -23,14 +23,14 @@ def look_at(eye, target, up=(0.0, 0.0, 1.0)):
     return pose
 
 
-def view(page, camera_from_sheet, scale=1.0):
+def view(page, camera_from_sheet, scale=1.0, page_mm=ts.PAGE_MM):
     """The page as `K` sees it: page pixels -> the sheet's plane (m) -> the camera, one homography."""
     ppm = DPI / 25.4 / scale
     # (a page pixel's center at its index: the page's edge at -0.5)
     page_to_sheet = np.array(
         [
-            [1 / ppm / 1000, 0, 0.5 / ppm / 1000 - ts.PAGE_MM[0] / 2000 * scale],
-            [0, -1 / ppm / 1000, ts.PAGE_MM[1] / 2000 * scale - 0.5 / ppm / 1000],
+            [1 / ppm / 1000, 0, 0.5 / ppm / 1000 - page_mm[0] / 2000 * scale],
+            [0, -1 / ppm / 1000, page_mm[1] / 2000 * scale - 0.5 / ppm / 1000],
             [0, 0, 1],
         ]
     )
@@ -100,3 +100,36 @@ def test_the_pdf_is_the_page_s_size(tmp_path, page):
     # (Pillow's PDF page size is the image's at its resolution: 297 x 210 mm at 300 dpi)
     img = Image.fromarray(ts.render(45.0))
     assert abs(img.size[0] / ts.DPI * 25.4 - ts.PAGE_MM[0]) < 0.2
+
+
+@pytest.mark.parametrize(
+    ("eye", "target"),
+    [
+        ((-0.20, 0.0, 0.10), (0.0, 0.0, 0.03)),
+        ((-0.14, 0.08, 0.06), (0.0, 0.0, 0.04)),
+        ((0.05, -0.25, 0.2), (0, 0, 0)),
+    ],
+)
+def test_the_charuco_board_gives_the_footprint_with_the_object_hiding_its_middle(eye, target):
+    board = ts.charuco_board()
+    page_mm = (1000 * board.cols * board.square_m, 1000 * board.rows * board.square_m)
+    page = board.image(DPI / 0.0254)
+    truth = look_at(np.array(eye), target)
+    frame = view(page, truth, page_mm=page_mm)
+    # the object: a disk 45 mm across hiding the middle square and the corners about it (drawn on the frame)
+    rim = np.array(
+        [
+            [0.0225 * np.cos(a), 0.0225 * np.sin(a), z, 1]
+            for a in np.linspace(0, 2 * np.pi, 60)
+            for z in (0, 0.13)
+        ]
+    )
+    cam = (truth @ rim.T)[:3]
+    uv = (K @ cam)[:2] / (K @ cam)[2]
+    hull = cv2.convexHull(uv.T.astype(np.float32)).astype(np.int32)
+    cv2.fillConvexPoly(frame, hull, (150, 120, 90))
+    seen = ts.detect_target("charuco", frame, K)
+    assert seen is not None
+    points = np.array([[0, 0, 0, 1], [0, 0, 0.1, 1]]).T
+    error = np.linalg.norm((seen.camera_from_sheet @ points - truth @ points)[:3], axis=0)
+    assert error.max() < 1e-3, error

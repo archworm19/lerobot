@@ -19,6 +19,7 @@ Print at 100 % (no "fit to page") and measure the 100 mm bar: `probe_session --s
 import argparse
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -166,6 +167,86 @@ def detect(
     rms = float(np.sqrt(np.mean(np.sum((projected.reshape(-1, 2) - pixels[use]) ** 2, axis=1))))
     markers = len({int(k) // 4 for k in use})
     return SheetPose(pose, markers, rms, len(use), len(objects))
+
+
+# ---- the calibration's ChArUco board as the target ---------------------------------------------------------------
+
+TARGETS = ("sheet", "charuco")
+
+
+def charuco_board() -> "Any":
+    """The board printed for the calibration (`calibration.boards.PRINTED_BOARD`: 9 x 7 squares of 25 mm)."""
+    from lerobot.felix_jr.calibration.boards import PRINTED_BOARD, parse_board
+
+    return parse_board(PRINTED_BOARD)
+
+
+def board_from_footprint(board: Any) -> np.ndarray:
+    """The footprint's frame in the board's (4, 4): the board's middle (the middle square's center, 9 x 7), z up.
+
+    OpenCV's board frame: its origin the outer top-left corner, x along the columns, y down the rows, z into the
+    board; the footprint's: x the same, y up the rows, z out of the board (up, on the table).
+    """
+    pose = np.diag([1.0, -1.0, -1.0, 1.0])
+    pose[:2, 3] = [board.cols * board.square_m / 2, board.rows * board.square_m / 2]
+    return pose
+
+
+def detect_charuco(
+    image_rgb: np.ndarray, matrix: np.ndarray, coeffs: np.ndarray | None = None, fisheye: bool = False
+) -> SheetPose | None:
+    """The footprint's pose (as `detect`'s) from the ChArUco board, the object standing on its middle square.
+
+    The corners the object hides are not found (each is named by the markers beside it); a corner its edge pulls off
+    is dropped (`OUTLIER_PX` from a first fit) and the pose solved again.
+    """
+    from lerobot.felix_jr.calibration.boards import MIN_POINTS, board_pose
+
+    board = charuco_board()
+    found = board.detect(image_rgb)
+    if found is None:
+        return None
+    d = np.zeros(0) if coeffs is None else np.asarray(coeffs, np.float64)
+
+    def residuals(camera_from_board: np.ndarray, ids: np.ndarray, pixels: np.ndarray) -> np.ndarray:
+        rvec = cv2.Rodrigues(camera_from_board[:3, :3])[0]
+        tvec = camera_from_board[:3, 3]
+        objects = board.points(ids).reshape(-1, 1, 3)
+        if fisheye:
+            projected = cv2.fisheye.projectPoints(objects, rvec, tvec, matrix, d)[0]
+        else:
+            projected = cv2.projectPoints(objects, rvec, tvec, matrix, d if d.size else None)[0]
+        return np.linalg.norm(projected.reshape(-1, 2) - pixels, axis=1)
+
+    try:
+        pose = board_pose(board, found, matrix, d, fisheye)
+        keep = residuals(pose, found.ids, found.pixels) < OUTLIER_PX
+        if keep.sum() < MIN_POINTS:
+            return None
+        from lerobot.felix_jr.calibration.boards import Detection
+
+        kept = Detection(found.ids[keep], found.pixels[keep])
+        pose = board_pose(board, kept, matrix, d, fisheye)
+    except ValueError:
+        return None
+    rms = float(np.sqrt(np.mean(residuals(pose, kept.ids, kept.pixels) ** 2)))
+    return SheetPose(pose @ board_from_footprint(board), len(kept), rms, len(kept), len(found))
+
+
+def detect_target(
+    target: str,
+    image_rgb: np.ndarray,
+    matrix: np.ndarray,
+    coeffs: np.ndarray | None = None,
+    fisheye: bool = False,
+    scale: float = 1.0,
+) -> SheetPose | None:
+    """The footprint's pose from `target` ("sheet": this module's, its print's `scale`; "charuco": the board's)."""
+    if target == "charuco":
+        return detect_charuco(image_rgb, matrix, coeffs, fisheye)
+    if target != "sheet":
+        raise ValueError(f"no target {target!r}: {TARGETS}")
+    return detect(image_rgb, matrix, coeffs, fisheye, scale)
 
 
 def main(argv: list[str] | None = None) -> None:
