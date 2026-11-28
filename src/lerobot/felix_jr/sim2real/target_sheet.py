@@ -148,30 +148,58 @@ def detect(
     sheet = marker_corners_m(scale)
     objects = np.concatenate([sheet[ids.ravel()[k]] for k in keep])
     pixels = np.concatenate([np.asarray(corners[k], np.float64).reshape(4, 2) for k in keep])
+    return solve(objects, pixels, matrix, coeffs, fisheye)
+
+
+def solve(
+    objects: np.ndarray,
+    pixels: np.ndarray,
+    matrix: np.ndarray,
+    coeffs: np.ndarray | None = None,
+    fisheye: bool = False,
+) -> SheetPose | None:
+    """The pose from the markers' corners (objects (N, 3), m; pixels (N, 2), through the lens), or None.
+
+    The corners are undistorted first, onto the same pinhole, and the pose solved there: EPnP on the raw pixels with
+    the wrist camera's strong rational lens gave poses tens of pixels off, and RANSAC kept none (probe3_cyl50_sheet:
+    no wrist frame "saw" the sheet with 5-10 markers in it). Then a fit on every corner and again without those far
+    from it (far or grazing markers give a corner a few pixels off now and then); the residual in the undistorted
+    pixels.
+    """
     d = np.zeros(0) if coeffs is None else np.asarray(coeffs, np.float64)
-    if fisheye:  # (the fit in normalized coordinates; the threshold scaled to them by the focal length)
-        points = cv2.fisheye.undistortPoints(pixels.reshape(-1, 1, 2), matrix, d).reshape(-1, 2)
-        k_used, d_used, threshold = np.eye(3), None, OUTLIER_PX / float(matrix[0, 0])
+    raw = pixels.reshape(-1, 1, 2).astype(np.float64)
+    if fisheye:
+        points = cv2.fisheye.undistortPoints(raw, matrix, d, P=matrix).reshape(-1, 2)
+    elif d.size:
+        points = cv2.undistortPoints(raw, matrix, d, P=matrix).reshape(-1, 2)
     else:
-        k_used, d_used, points, threshold = matrix, (d if d.size else None), pixels, OUTLIER_PX
-    # far or grazing markers give a corner a few pixels off now and then: RANSAC, then a refinement on the inliers
-    ok, rvec, tvec, inliers = cv2.solvePnPRansac(
-        objects, points, k_used, d_used, reprojectionError=threshold, flags=cv2.SOLVEPNP_EPNP
-    )
-    if not ok or inliers is None or len(inliers) < 4 * MIN_MARKERS:
+        points = pixels.astype(np.float64)
+    # a fit on every corner, then again without those far from it (twice at most): OpenCV's RANSAC failed even on
+    # exact corners of a steep view (the strong-lens test), where one fit on them all is exact
+    keep = np.ones(len(objects), bool)
+    for _ in range(3):
+        if keep.sum() < 4 * MIN_MARKERS:
+            return None
+        ok, rvec, tvec = cv2.solvePnP(objects[keep], points[keep], matrix, None, flags=cv2.SOLVEPNP_SQPNP)
+        if not ok:
+            return None
+        rvec, tvec = cv2.solvePnPRefineLM(objects[keep], points[keep], matrix, None, rvec, tvec)
+        projected = cv2.projectPoints(objects, rvec, tvec, matrix, None)[0].reshape(-1, 2)
+        residual = np.linalg.norm(projected - points, axis=1)
+        within = residual < max(OUTLIER_PX, 3.0 * float(np.median(residual[keep])))
+        if (within == keep).all():
+            break
+        keep = within
+    keep &= residual < OUTLIER_PX
+    if keep.sum() < 4 * MIN_MARKERS:
         return None
-    use = inliers.ravel()
-    rvec, tvec = cv2.solvePnPRefineLM(objects[use], points[use], k_used, d_used, rvec, tvec)
+    use = np.flatnonzero(keep)
     pose = np.eye(4)
     pose[:3, :3] = cv2.Rodrigues(rvec)[0]
     pose[:3, 3] = tvec.ravel()
-    if fisheye:
-        projected = cv2.fisheye.projectPoints(objects[use].reshape(-1, 1, 3), rvec, tvec, matrix, d)[0]
-    else:
-        projected = cv2.projectPoints(objects[use], rvec, tvec, matrix, d if d.size else None)[0]
-    rms = float(np.sqrt(np.mean(np.sum((projected.reshape(-1, 2) - pixels[use]) ** 2, axis=1))))
+    rms = float(np.sqrt(np.mean(residual[keep] ** 2)))
     markers = len({int(k) // 4 for k in use})
-    return SheetPose(pose, markers, rms, len(use), len(objects))
+    return SheetPose(pose, markers, rms, int(keep.sum()), len(objects))
 
 
 # ---- the calibration's ChArUco board as the target ---------------------------------------------------------------

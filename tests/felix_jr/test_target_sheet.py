@@ -135,3 +135,41 @@ def test_the_charuco_board_gives_the_footprint_with_the_object_hiding_its_middle
     points = np.array([[0, 0, 0, 1], [0, 0, 0.1, 1]]).T
     error = np.linalg.norm((seen.camera_from_sheet @ points - truth @ points)[:3], axis=0)
     assert error.max() < 1e-3, error
+
+
+# the right wrist camera's lens (calib_20261119_joint.urdf: rational, strong): EPnP on its raw pixels gave poses tens of
+# pixels off (probe3_cyl50_sheet)
+WRIST_K = np.array([[341.5, 0.0, 315.2], [0.0, 340.3, 261.0], [0.0, 0.0, 1.0]])
+WRIST_D = np.array([-0.7133, 1.5386, -0.0025, -0.0034, -1.8578, -0.7941, 1.6982, -1.9364, 0, 0, 0, 0, 0, 0])
+
+
+@pytest.mark.parametrize(
+    ("eye", "target"),
+    [
+        ((-0.20, 0.0, 0.10), (0.0, 0.0, 0.03)),
+        ((-0.12, 0.05, 0.08), (0.0, 0.0, 0.05)),
+        ((-0.08, -0.03, 0.12), (0, 0, 0)),
+    ],
+)
+def test_the_pose_through_a_strong_lens(eye, target):
+    truth = look_at(np.array(eye), target)
+    corners = ts.marker_corners_m().reshape(-1, 3)
+    rvec = cv2.Rodrigues(truth[:3, :3])[0]
+    pixels = cv2.projectPoints(corners, rvec, truth[:3, 3], WRIST_K, WRIST_D)[0].reshape(-1, 2)
+    cam = corners @ truth[:3, :3].T + truth[:3, 3]
+    seen = (
+        (cam[:, 2] > 0.02)
+        & (pixels[:, 0] > 5)
+        & (pixels[:, 0] < 635)
+        & (pixels[:, 1] > 5)
+        & (pixels[:, 1] < 475)
+    )
+    seen = seen.reshape(-1, 4).all(axis=1).repeat(4)  # (whole markers only)
+    rng = np.random.default_rng(0)
+    noisy = pixels[seen] + rng.normal(0, 0.3, (seen.sum(), 2))
+    noisy[0] += 6.0  # (a corner pulled off)
+    pose = ts.solve(corners[seen], noisy, WRIST_K, WRIST_D)
+    assert pose is not None and pose.corners < seen.sum()  # (the bad corner left out)
+    points = np.array([[0, 0, 0, 1], [0, 0, 0.1, 1]]).T
+    error = np.linalg.norm((pose.camera_from_sheet @ points - truth @ points)[:3], axis=0)
+    assert error.max() < 1e-3, error
