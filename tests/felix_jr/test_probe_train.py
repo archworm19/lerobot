@@ -299,3 +299,35 @@ def test_heads_read_frames_of_their_own_size():
     assert run_size([HeadSpec("a", "attention", size=big)]) == big
     with pytest.raises(ValueError, match="several sizes"):
         run_size([HeadSpec("a", "attention"), replace(HeadSpec("b", "mean"), size=big)])
+
+
+def test_flagged_frames_are_left_out_and_a_held_object_may_move(tmp_path):
+    """`ProbeData.kept`: a frame whose object moved (unless held) or tilted past the limits is not kept, and the
+    training loader reads only the kept frames; without limits (or without the flags), every frame."""
+    import numpy as np
+
+    from lerobot.felix_jr.sim2real.probe_train import ProbeData, loader
+
+    n = 6
+    np.save(
+        tmp_path / "frames.npy",
+        np.arange(n, dtype=np.uint8)[:, None, None, None].repeat(4, 1).repeat(4, 2).repeat(3, 3),
+    )
+    moved = np.array([0.0, 0.002, 0.05, 0.05, 0.0, 0.0])
+    tilt = np.array([0.0, 1.0, 0.0, 0.0, 30.0, 2.0])
+    held = np.array([0, 0, 0, 1, 0, 1])  # (frame 3: moved 5 cm, but held: lifted, not knocked)
+    np.savez(
+        tmp_path / "labels.npz",
+        in_pinch=np.zeros((n, 6)),
+        visible=np.ones(n),
+        moved=moved,
+        tilt=tilt,
+        held=held,
+    )
+    data = ProbeData(tmp_path, max_moved_m=0.01, max_tilt_deg=10.0)
+    assert data.kept.tolist() == [True, True, False, True, False, True]
+    assert ProbeData(tmp_path).kept.all()
+    seen = sorted(
+        int(i) for _, idx in loader(tmp_path, 2, True, 0, keep=np.flatnonzero(data.kept)) for i in idx
+    )
+    assert seen == [0, 1, 3, 5]

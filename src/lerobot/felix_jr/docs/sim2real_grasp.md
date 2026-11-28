@@ -936,6 +936,19 @@ alone 21.3 / 40.4). On the real sessions, the centre's median error from the hea
   the bottom on the table, 4.4 / 6.6 mm on the dev sessions, better than v224 from it (9 / 15). Not acted on yet (the
   sessions were for whether the probe sees the object, not the fit's accuracy).
 
+**The views on the GPU instead of a CPU pool (built 2026-11-28).** `mjlab_env.ViewNoise`, a reset event after the
+pool's: each attack start's gripper moved by an offset (along, across, up; N(mean, std), m) through the start's own
+Jacobian (computed once for the pool on the CPU, ~1 s), plus joint noise; the other starts untouched (noise knocked
+held objects: in the jaws and lifted kept 26-30 % with it). `probe_data --view-mean --view-std --joint-noise-deg` on
+an ordinary pool (`multi2_train`), and each frame's flags (`moved`: the object since its start; `tilt`);
+`probe_train --max-moved-m --max-tilt-deg` leaves out the frames of a knocked object (moved unless held, or tilted)
+from training and the scores. Checked: the offset lands within 4 mm of the one asked for (`test_view_noise_smoke`).
+On the pod (RTX 4090), the CPU view pool's shift (mean -3 / 0 / +2.5 cm, std 2 / 1.5 / 2, joints 2-4 deg): 12,288
+frames in 11 s, every one with the object in view, 91 % kept (attack 100 %, the others 86-91 %), the attack views
+5.8-14.1 cm off, the pinch point at 0.74-1.69 of the object's height (the CPU pool's 6.2-14.6, 0.74-1.88; the sessions'
+8.5-16, 1.13-1.56): no CPU pool to draw (8 min there, and 64 workers crashed MuJoCo's compile), and the views'
+distribution a recording's argument.
+
 **The calibration's ChArUco board as the target** (`--target charuco`, added 2026-11-28): the object stands centered
 on its middle square (9 x 7 squares of 25 mm: the board's middle is that square's center); the corners it hides are
 not found, each named by the markers beside it, and one its edge pulls off is dropped before the pose is solved again

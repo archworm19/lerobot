@@ -64,6 +64,7 @@ def record(
     device: str = "cuda:0",
     seed: int = 0,
     appearance: bool = False,
+    view_noise: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The dataset (the module docstring) written into `out`; returns its summary."""
     from mjlab.rl import MjlabOnPolicyRunner
@@ -73,7 +74,15 @@ def record(
     torch.manual_seed(seed)
     settings = json.loads((train_dir / "settings.json").read_text())
     sensor = camera_cfg(*size, data_types=("rgb", "segmentation"))
-    env, wrapped = make_video_env(settings, worlds, device, pool, sensors=(sensor,), appearance=appearance)
+    env, wrapped = make_video_env(
+        settings,
+        worlds,
+        device,
+        pool,
+        sensors=(sensor,),
+        appearance=appearance,
+        view_noise=view_noise,
+    )
     runner = MjlabOnPolicyRunner(wrapped, asdict(runner_cfg(1, 0, "tensorboard", 1, 24)), None, device)
     ckpt = train_dir / (checkpoint or "model_final.pt")
     runner.load(str(ckpt), map_location=device)
@@ -96,6 +105,8 @@ def record(
             "pinch_pos",
             "pinch_quat",
             "visible",
+            "moved",
+            "tilt",
             "held",
             "pool",
             "row",
@@ -124,7 +135,13 @@ def record(
                 pos, quat = task.pinch_pose(env)
                 labels["pinch_pos"].append(pos.cpu().numpy().copy())
                 labels["pinch_quat"].append(quat.cpu().numpy().copy())
-                labels["in_root"].append(cyl.in_root(env).cpu().numpy())
+                in_root = cyl.in_root(env)
+                labels["in_root"].append(in_root.cpu().numpy())
+                # (the frame's flags, for filtering after: the object's move since its start, and its tilt)
+                start = term.qpos[term.rows][:, term.object_q].to(in_root.dtype)
+                labels["moved"].append((in_root[:, :3] - start).norm(dim=1).cpu().numpy())
+                up = in_root[:, 5].abs().clamp(max=1.0)
+                labels["tilt"].append(torch.rad2deg(torch.arccos(up)).cpu().numpy())
                 labels["size"].append(cyl.size(env).cpu().numpy())
                 labels["visible"].append(object_share(env, cyl).cpu().numpy())
                 labels["held"].append((task.held(env, cyl) > 0).cpu().numpy())
@@ -144,6 +161,7 @@ def record(
         "pool": str(pool),
         "noise": noise,
         "appearance": appearance,
+        "view_noise": view_noise,
         "every": every,
         "seconds": time.perf_counter() - started,
         "visible_share": float((arrays["visible"] > 0).mean()),
@@ -175,6 +193,24 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--appearance", action="store_true", help="the look randomized (`appearance`)")
+    parser.add_argument(
+        "--view-mean",
+        type=float,
+        nargs=3,
+        default=None,
+        metavar=("ALONG", "ACROSS", "UP"),
+        help="the attack starts' gripper moved at each reset (m; `mjlab_env.ViewNoise`): the offset's mean",
+    )
+    parser.add_argument(
+        "--view-std", type=float, nargs=3, default=(0.0, 0.0, 0.0), metavar=("ALONG", "ACROSS", "UP")
+    )
+    parser.add_argument(
+        "--joint-noise-deg",
+        type=float,
+        nargs="+",
+        default=(0.0,),
+        help="with --view-mean: the joints' own spread (one, or one a joint: pan, lift, elbow, wrist flex, roll)",
+    )
     args = parser.parse_args(argv)
     summary = record(
         args.train_dir,
@@ -190,6 +226,13 @@ def main(argv: list[str] | None = None) -> None:
         args.device,
         args.seed,
         args.appearance,
+        None
+        if args.view_mean is None
+        else {
+            "mean_m": tuple(args.view_mean),
+            "std_m": tuple(args.view_std),
+            "joint_std_deg": tuple(args.joint_noise_deg),
+        },
     )
     print(json.dumps(summary, indent=1))
 

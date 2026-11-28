@@ -370,19 +370,30 @@ class FrameBatches(torch.utils.data.Dataset):
 
 
 def loader(
-    folder: Path, batch: int, shuffle: bool, workers: int, seed: int = 0, device: str = "cpu"
+    folder: Path,
+    batch: int,
+    shuffle: bool,
+    workers: int,
+    seed: int = 0,
+    device: str = "cpu",
+    keep: np.ndarray | None = None,
 ) -> torch.utils.data.DataLoader:
     """A `DataLoader` of `FrameBatches`: `workers` processes gather the batches ahead (prefetched, pinned).
 
-    `shuffle`: random batches of `batch` (the last partial one dropped), else in order (all of them).
+    `shuffle`: random batches of `batch` (the last partial one dropped), else in order (all of them). `keep`: only these
+    frames' indices (training's, `ProbeData.kept`).
     """
     data = FrameBatches(folder)
     gen = torch.Generator().manual_seed(seed)
-    base = (
-        torch.utils.data.RandomSampler(data, generator=gen)
-        if shuffle
-        else torch.utils.data.SequentialSampler(data)
-    )
+    base: Any
+    if keep is not None:
+        base = (
+            torch.utils.data.SubsetRandomSampler(keep.tolist(), generator=gen) if shuffle else keep.tolist()
+        )
+    elif shuffle:
+        base = torch.utils.data.RandomSampler(data, generator=gen)
+    else:
+        base = torch.utils.data.SequentialSampler(data)
     sampler = torch.utils.data.BatchSampler(base, batch, drop_last=shuffle)
     return torch.utils.data.DataLoader(
         data,
@@ -398,14 +409,29 @@ def loader(
 class ProbeData:
     """A `probe_data` folder: its frames (memory-mapped) and labels."""
 
-    def __init__(self, folder: Path) -> None:
-        """The frames and labels of `folder`."""
+    def __init__(
+        self, folder: Path, max_moved_m: float | None = None, max_tilt_deg: float | None = None
+    ) -> None:
+        """The frames and labels of `folder`.
+
+        `kept`: the frames that pass the flags (`probe_data`'s, with `--joint-noise-deg`): the object moved at most
+        `max_moved_m` since its start unless held (a held one moves with the jaws) and tilted at most `max_tilt_deg` (a start
+        that knocked it); all of them without.
+        Training reads only those; the scores count only those (the rest neither taught nor scored).
+        """
         self.folder = folder
         self.frames = np.load(folder / "frames.npy", mmap_mode="r")
         labels = np.load(folder / "labels.npz")
         self.labels = {k: labels[k] for k in labels.files if k not in ("pools", "summary")}
         self.n = len(self.labels["in_pinch"])
         self.visible = self.labels["visible"] > VISIBLE_SHARE
+        self.kept = np.ones(self.n, bool)
+        if (
+            max_moved_m is not None and "moved" in self.labels
+        ):  # (a held object moves with the jaws: not knocked)
+            self.kept &= (self.labels["moved"] <= max_moved_m) | self.labels["held"].astype(bool)
+        if max_tilt_deg is not None and "tilt" in self.labels:
+            self.kept &= self.labels["tilt"] <= max_tilt_deg
 
     @property
     def has_pinch_pose(self) -> bool:
@@ -616,7 +642,7 @@ def evaluate(
                         )
                     h.eval_rounds = None
     target = data.targets()
-    seen = data.visible
+    seen = data.visible & data.kept  # (scored: in view and not flagged)
     dist = np.linalg.norm(target[:, :3], axis=1)
     pool = data.labels["pool"]
     held = data.labels["held"].astype(bool)
@@ -652,7 +678,7 @@ def evaluate(
             "axis_deg": stats(everything, axis_deg),
             "radius_mm": stats(everything, radius_mm),
             "height_mm": stats(everything, height_mm),
-            "in_view_accuracy": float(np.mean(p["in_view"] == seen)),
+            "in_view_accuracy": float(np.mean((p["in_view"] == data.visible)[data.kept])),
         }
         if prior_err is not None:
             from .head_prior import gain_curve
@@ -689,6 +715,8 @@ def train(
     workers: int = 8,
     max_steps: int | None = None,
     compiled: bool = False,
+    max_moved_m: float | None = None,
+    max_tilt_deg: float | None = None,
 ) -> dict[str, Any]:
     """The heads trained (the module docstring); returns the metrics.
 
@@ -697,7 +725,8 @@ def train(
     """
     torch.manual_seed(seed)
     dino = dinov2_small(device, hub)
-    data, test = ProbeData(train_dir), ProbeData(test_dir)
+    data = ProbeData(train_dir, max_moved_m, max_tilt_deg)
+    test = ProbeData(test_dir, max_moved_m, max_tilt_deg)
     seen_targets = data.targets()[data.visible]
     mean = torch.tensor(seen_targets.mean(axis=0), device=device)
     std = torch.tensor(seen_targets.std(axis=0) + 1e-6, device=device)
@@ -730,7 +759,7 @@ def train(
     size = run_size(specs)
     labels = data.on_device(device)
     mean_t = torch.as_tensor(mean_size, dtype=torch.float32, device=device)
-    batches = loader(data.folder, batch, True, workers, seed, device)
+    batches = loader(data.folder, batch, True, workers, seed, device, keep=np.flatnonzero(data.kept))
     per_epoch = min(len(batches), max_steps) if max_steps else len(batches)
     steps = epochs * per_epoch
     optims = {name: torch.optim.AdamW(h.parameters(), lr=lr, weight_decay=1e-4) for name, h in heads.items()}
@@ -870,6 +899,15 @@ def main(argv: list[str] | None = None) -> None:
         help="evaluate a trained heads.pt on --test (its priors as training's evaluation drew them); --train unused",
     )
     parser.add_argument(
+        "--max-moved-m",
+        type=float,
+        default=None,
+        help="frames whose object moved more since its start: left out",
+    )
+    parser.add_argument(
+        "--max-tilt-deg", type=float, default=None, help="frames whose object tilted more: left out"
+    )
+    parser.add_argument(
         "--size",
         type=int,
         nargs=2,
@@ -881,7 +919,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.eval_only is not None:
         dino = dinov2_small(args.device, args.hub)
         heads, specs, scale = load_heads(args.eval_only, args.device)
-        test = ProbeData(args.test)
+        test = ProbeData(args.test, args.max_moved_m, args.max_tilt_deg)
         uses_prior = any(sp.kind in PRIOR_KINDS for sp in specs.values()) and test.has_pinch_pose
         table = test.prior_table(args.seed + 10_000) if uses_prior else None
         mean_size = test.targets()[test.visible][:, 6:8].mean(axis=0)
@@ -907,6 +945,8 @@ def main(argv: list[str] | None = None) -> None:
         args.workers,
         args.max_steps,
         args.compile,
+        args.max_moved_m,
+        args.max_tilt_deg,
     )
     summary = {
         n: {"center_mm": m["center_mm"], "center_mm_not_held": m["center_mm_not_held"]}

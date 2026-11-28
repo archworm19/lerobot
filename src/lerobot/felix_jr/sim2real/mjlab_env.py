@@ -90,6 +90,103 @@ def sim_cfg() -> "SimulationCfg":
     )
 
 
+class ViewNoise:
+    """A reset event: the attack starts' gripper moved off the start, for views wider than the pools' (the probe's data).
+
+    Each reset world whose start is in `pools` (default the attack's) gets a task-space offset, (along, across, up)
+    in the gripper's frame (along: the gripper's axis, back is negative; across: the jaws' line; up: the root's
+    vertical) drawn from N(`mean_m`, `std_m`), made joint offsets through the start's own Jacobian (the pinch point's,
+    at the start's joints: `starts.StartSampler.attack_joints`' map, computed once for the pool on the CPU when first
+    called), plus Gaussian joint offsets (`joint_std_deg`, `robot.JOINTS`'); clipped to the joints' ranges, the servos
+    told to hold there. The other starts untouched (a held object would be knocked). Nothing is checked here: the
+    frames carry the object's move and tilt (`probe_data`) and are filtered after (`probe_train --max-moved-m`). Runs
+    after the pool's reset (its order in `env_cfg`); needs a pool (`pool_reset`).
+    """
+
+    def __init__(self, cfg: Any, env: Any) -> None:
+        """Nothing until the first reset (the pool's term is built by then)."""
+        self.basis: Any = None  # (starts, joints, 3): each start's joint offsets per unit offset (m)
+        self.chosen: Any = None  # (starts,) bool: in `pools`
+
+    def _prepare(self, env: Any, pools: Sequence[str]) -> None:
+        import torch
+
+        from lerobot.felix_jr.calibration.xle_robot_model import arm_joint, pinch_frame
+        from lerobot.felix_jr.harness import api
+
+        from .pool_reset import pool_reset
+
+        term = pool_reset(env)
+        if term is None:
+            raise ValueError("ViewNoise needs a start pool (`env_cfg(start_pool=...)`)")
+        m = env.sim.mj_model
+        adr = [int(m.joint(f"robot/{j}").qposadr[0]) for j in robot.JOINTS]
+        model = XleRobotModel.load(api.MODEL)
+        qpos = term.qpos.cpu().numpy()
+        chosen = np.isin(term.pool.pool, list(pools))
+        basis = np.zeros((len(qpos), len(robot.JOINTS), 3))
+        for i in np.flatnonzero(chosen):
+            readings = {
+                f"{j}.pos": float(np.degrees(qpos[i, a])) for j, a in zip(robot.JOINTS, adr, strict=True)
+            }
+            q = model.joint_vector({"right": readings})
+            joints = [arm_joint("right", j) for j in robot.JOINTS]
+            pose, jac = model.frame_jacobian(pinch_frame("right"), q, joints)
+            # (along: the gripper's axis, its z; across: the jaws' line, its x; up: the root's z)
+            moves = np.column_stack([pose[:3, 2], pose[:3, 0], [0.0, 0.0, 1.0]])
+            basis[i] = np.linalg.pinv(jac[:3]) @ moves
+        self.basis = torch.as_tensor(basis, device=env.device, dtype=torch.float32)
+        self.chosen = torch.as_tensor(chosen, device=env.device)
+
+    def __call__(
+        self,
+        env: Any,
+        env_ids: Any,
+        mean_m: Sequence[float] = (0.0, 0.0, 0.0),
+        std_m: Sequence[float] = (0.0, 0.0, 0.0),
+        joint_std_deg: Sequence[float] = (0.0,),
+        pools: Sequence[str] = ("attack",),
+    ) -> None:
+        """Move the reset worlds' arms (the class docstring)."""
+        import torch
+
+        from .pool_reset import pool_reset
+
+        if len(env_ids) == 0:
+            return
+        if self.basis is None:
+            self._prepare(env, pools)
+        dev = env.device
+        env_ids = torch.as_tensor(env_ids, device=dev)
+        term = pool_reset(env)
+        assert term is not None
+        rows = term.rows[env_ids]
+        mine = self.chosen[rows]
+        if not mine.any():
+            return
+        env_ids, rows = env_ids[mine], rows[mine]
+        n = len(env_ids)
+        mean = torch.as_tensor(mean_m, device=dev, dtype=torch.float32)
+        std = torch.as_tensor(std_m, device=dev, dtype=torch.float32)
+        offset = mean + torch.randn(n, 3, device=dev) * std
+        dq = torch.einsum("njk,nk->nj", self.basis[rows], offset)
+        jstd = np.broadcast_to(np.radians(np.asarray(joint_std_deg, dtype=float)), (len(robot.JOINTS),))
+        dq = dq + torch.randn(n, len(robot.JOINTS), device=dev) * torch.as_tensor(
+            jstd, device=dev, dtype=torch.float32
+        )
+        m, data = env.sim.mj_model, env.sim.data
+        adr = torch.as_tensor([int(m.joint(f"robot/{j}").qposadr[0]) for j in robot.JOINTS], device=dev)
+        lo = torch.as_tensor([m.jnt_range[m.joint(f"robot/{j}").id][0] for j in robot.JOINTS], device=dev)
+        hi = torch.as_tensor([m.jnt_range[m.joint(f"robot/{j}").id][1] for j in robot.JOINTS], device=dev)
+        q = data.qpos[env_ids[:, None], adr[None]] + dq.to(data.qpos.dtype)
+        q = torch.maximum(torch.minimum(q, hi.to(q.dtype)), lo.to(q.dtype))
+        data.qpos[env_ids[:, None], adr[None]] = q
+        entity = env.scene["robot"]
+        names = [nm.split("/", 1)[-1] for nm in entity.joint_names]
+        ids = torch.as_tensor([names.index(j) for j in robot.JOINTS], device=dev)
+        entity.set_joint_position_target(q.float(), joint_ids=ids, env_ids=env_ids)
+
+
 def joint_targets(model: XleRobotModel, arm: str, pose: Mapping[str, float]) -> dict[str, float]:
     """LeRobot's readings as the simulator's joint angles (rad), as `robot.set_pose` sets them."""
     angles = {j: float(np.radians(pose[f"{j}.pos"])) for j in robot.JOINTS if f"{j}.pos" in pose}
@@ -161,6 +258,7 @@ def env_cfg(
     estimate_noise_m: float = 0.003,
     grasp_point_fit: str = "side",
     appearance: bool = False,
+    view_noise: Mapping[str, Any] | None = None,
 ) -> "ManagerBasedRlEnvCfg":
     """The grasp-and-lift environment: `body` on the table at `table_z`, the arm from `start` (the module docstring).
 
@@ -345,6 +443,8 @@ def env_cfg(
         from . import appearance as look
 
         events.update(look.events())
+    if view_noise is not None:  # (after the pool's reset: the dict's order is the order mjlab applies them)
+        events["view_noise"] = EventTermCfg(func=ViewNoise, mode="reset", params=dict(view_noise))
     return ManagerBasedRlEnvCfg(
         scene=SceneCfg(
             num_envs=num_envs, env_spacing=0.0, entities=entities, sensors=task.sensors(cyl.contact_match())
