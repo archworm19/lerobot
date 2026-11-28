@@ -189,3 +189,19 @@ def test_an_object_off_its_target_or_a_target_unseen_is_named():
     off[1, 3] = -0.055  # (probe1_cyl50's spot 2: the object on the board's edge)
     assert "9 cm from the board" in ps.misplaced(np.array([-0.395, 0.034, 0.81]), off, "the board")
     assert "does not see" in ps.misplaced(np.array([-0.39, 0.04, 0.755]), None, "the board")
+
+
+def test_a_cylinder_is_drawn_where_it_projects():
+    image = np.zeros((480, 640, 3), np.uint8)
+    cylinder = np.array(
+        [0.0, 0.0, 0.2, 0.0, 1.0, 0.0, 0.02, 0.1]
+    )  # 20 cm ahead, its axis along the image's y
+    ps.draw_cylinder(image, cylinder, K, np.eye(4), (0, 255, 0))
+    assert image[240, 320, 1] == 255  # (its center's dot)
+    rim = 0.05 * K[1, 1] / 0.2  # (the rims 5 cm up and down the axis)
+    assert (
+        image[int(240 + rim) - 3 : int(240 + rim) + 4, 320 - 40 : 320 + 40, 1].max() == 255
+    )  # (edge on: a line)
+    behind = np.zeros_like(image)
+    ps.draw_cylinder(behind, cylinder * [1, 1, -1, 1, 1, 1, 1, 1], K, np.eye(4), (0, 255, 0))
+    assert behind.max() == 0  # (nothing for a cylinder behind the camera)

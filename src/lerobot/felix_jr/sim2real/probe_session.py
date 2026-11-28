@@ -5,6 +5,7 @@ there), and `--evaluate` scores any heads on its frames afterwards, on the Mac: 
 
   uv run --extra felix_jr --extra felix_jr_sim --extra pyzmq-dep python -m lerobot.felix_jr.sim2real.probe_session \
       <name> --object pyri 45 130 [--spots 6] [--target sheet|charuco] [--sheet-scale 1.0] [--note "..."]
+      [--live <heads.pt> [--live-head iter3_separate]]
 
   uv run --extra felix_jr_sim python -m lerobot.felix_jr.sim2real.probe_session --evaluate <name> [<name> ...] \
       --heads <heads.pt> [--heads ...] --out <dir> [--priors 12]
@@ -254,6 +255,143 @@ def quick_check(placement: Placement) -> str:
     return text
 
 
+# ---- the live view -------------------------------------------------------------------------------------------------
+
+# BGR: the head camera's fit, the wrist's estimate (this frame), their running mean (the spot so far), the truth
+COLORS = {"head": (255, 120, 0), "wrist": (0, 0, 255), "mean": (255, 0, 255), "truth": (0, 200, 0)}
+LIVE_SCALE = 3  # the frame as the probe sees it (224 x 168), shown this many times larger
+LIVE_HEAD = "iter3_separate"  # the head shown by default (if the file has it): sub-experiment 6's best
+
+
+def draw_cylinder(
+    image: np.ndarray,
+    cylinder: np.ndarray,
+    k: np.ndarray,
+    cam_from_pinch: np.ndarray,
+    color: tuple[int, int, int],
+    thickness: int = 2,
+) -> None:
+    """A cylinder (8: center, axis (pinch), radius, height) on `image` (pinhole `k`): its two rims and its center."""
+    import cv2
+
+    center, axis, radius, height = cylinder[:3], cylinder[3:6], float(cylinder[6]), float(cylinder[7])
+    a = axis / max(float(np.linalg.norm(axis)), 1e-9)
+    u = np.cross(a, [1.0, 0.0, 0.0])
+    u = u / np.linalg.norm(u) if np.linalg.norm(u) > 1e-6 else np.array([0.0, 1.0, 0.0])
+    v = np.cross(a, u)
+    t = np.linspace(0.0, 2 * np.pi, 48)
+
+    def pixels(points: np.ndarray) -> np.ndarray | None:
+        cam = points @ cam_from_pinch[:3, :3].T + cam_from_pinch[:3, 3]
+        if (cam[:, 2] <= 0.01).any():
+            return None
+        uv = cam @ k.T
+        return (uv[:, :2] / uv[:, 2:3]).round().astype(np.int32)
+
+    for end in (-0.5, 0.5):
+        rim = pixels(center + end * height * a + radius * (np.outer(np.cos(t), u) + np.outer(np.sin(t), v)))
+        if rim is not None:
+            cv2.polylines(image, [rim.reshape(-1, 1, 2)], True, color, thickness, cv2.LINE_AA)
+    dot = pixels(center[None])
+    if dot is not None:
+        cv2.circle(image, tuple(int(x) for x in dot[0]), 3 * thickness, color, -1, cv2.LINE_AA)
+
+
+class LiveView:
+    """The session's live window: each wrist frame with the head's fit, the wrist's estimate, their mean, the truth.
+
+    The estimate is one prior head of a `probe_train` heads.pt (`LIVE_HEAD` by default), its prior the head's fit, run
+    on the frame prepared as the simulator renders (`probe_real.prepare`); the mean is of the spot's estimates so far,
+    in the root frame through each frame's joints (`reset` at each spot). The errors against the truth (the target
+    seen in the frame) are written on it. `show=False`: nothing shown, the picture returned (tests).
+    """
+
+    def __init__(
+        self, heads_path: Path, name: str | None = None, device: str = "cpu", show: bool = True
+    ) -> None:
+        """Load the heads and DINOv2 (`probe_train.load_heads`, `dinov2_small`)."""
+        from .probe_train import PRIOR_KINDS, dinov2_small, load_heads
+
+        heads, specs, scale = load_heads(heads_path, device)
+        prior_heads = [n for n, spec in specs.items() if spec.kind in PRIOR_KINDS]
+        if name is None:
+            name = LIVE_HEAD if LIVE_HEAD in prior_heads else (prior_heads or list(specs))[0]
+        if name not in specs:
+            raise ValueError(f"no head {name!r} in {heads_path}: {list(specs)}")
+        self.name, self.heads, self.specs, self.scale = name, {name: heads[name]}, {name: specs[name]}, scale
+        self.dino, self.device, self.show = dinov2_small(device, None), device, show
+        self.roots: list[np.ndarray] = []
+
+    def reset(self) -> None:
+        """A new spot: the mean starts again."""
+        self.roots = []
+
+    def __call__(self, view: Any, record: Placement, label: str = "") -> np.ndarray:
+        """Estimate, draw and show one wrist frame of `record`'s spot; returns the picture (BGR)."""
+        import cv2
+
+        from .probe_real import RealFrame, estimate, prepare
+
+        rgb, k, cam_from_pinch = prepare(view)
+        if record.head_fit is None:
+            raise ValueError("no head fit for the live view")
+        prior = fit_in_pinch(record.head_fit, view.root_from_pinch)
+        frame = RealFrame(
+            "live",
+            label,
+            None,
+            ARM,
+            rgb,
+            k,
+            cam_from_pinch,
+            view.root_from_pinch,
+            (prior[:3], prior[3:6], float(prior[6]), float(prior[7])),
+        )
+        est = estimate(
+            [frame], self.heads, self.specs, self.scale, self.dino, self.device, priors=prior[None]
+        )
+        e = est[self.name]
+        wrist = np.concatenate([e["center"][0], e["axis"][0], e["size"][0]])
+        root_from_pinch = view.root_from_pinch
+        self.roots.append(root_from_pinch[:3, :3] @ wrist[:3] + root_from_pinch[:3, 3])
+        pinch_from_root = np.linalg.inv(root_from_pinch)
+        mean = wrist.copy()
+        mean[:3] = pinch_from_root[:3, :3] @ np.mean(self.roots, axis=0) + pinch_from_root[:3, 3]
+        truth = frame_truth(view, record.item, record.sheet_scale, record.target)
+        shown = {"head": prior, "wrist": wrist, "mean": mean}
+        if truth is not None:
+            shown["truth"] = np.concatenate(
+                [truth.center_pinch, truth.axis_pinch, [record.item.diameter / 2, record.item.height]]
+            )
+        k_big = k.copy()
+        k_big[:2] *= LIVE_SCALE
+        picture = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), None, fx=LIVE_SCALE, fy=LIVE_SCALE)
+        for what in ("truth", "head", "mean", "wrist"):
+            if what in shown:
+                draw_cylinder(picture, shown[what], k_big, cam_from_pinch, COLORS[what])
+        lines = [f"spot {record.spot} {label}: {self.name}, frame {len(self.roots)}"]
+        for what in ("head", "wrist", "mean"):
+            text = what + (" (running mean)" if what == "mean" else "")
+            if truth is not None:
+                d = 1000 * np.linalg.norm(shown[what][:3] - truth.center_pinch)
+                text += f": {d:.0f} mm off"
+            lines.append(text)
+        if truth is None:
+            lines.append("truth: the target not seen")
+        for i, line in enumerate(lines):
+            color = COLORS.get(line.split(" ")[0].split(":")[0], (255, 255, 255))
+            cv2.putText(
+                picture, line, (10, 28 + 26 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 4, cv2.LINE_AA
+            )
+            cv2.putText(
+                picture, line, (10, 28 + 26 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2, cv2.LINE_AA
+            )
+        if self.show:
+            cv2.imshow("probe live (blue head, red wrist, magenta mean, green truth)", picture)
+            cv2.waitKey(1)
+        return picture
+
+
 # ---- the session --------------------------------------------------------------------------------------------------
 
 
@@ -269,6 +407,7 @@ def run_placement(
     assume_estimate: bool,
     ask: Callable[[str], str] = input,
     stands_on: str = "sheet",
+    live: LiveView | None = None,
 ) -> Placement | None:
     """One spot (the module docstring); its record, or None if the person stopped at the placing."""
     from lerobot.felix_jr.harness import api, grasping
@@ -354,7 +493,19 @@ def run_placement(
         if not ask("  run it anyway? [y/N] ").strip().lower().startswith("y"):
             record.outcome = "no-go"
             return record
-    taker = ViewTaker(lambda: wrist_view(h.model, h.client.wrist_capture(ARM)), kept, ask)
+    if live is not None:
+        live.reset()
+
+    def take() -> Any:
+        frame = wrist_view(h.model, h.client.wrist_capture(ARM))
+        if live is not None:
+            try:  # (the live view never stops the session)
+                live(frame, record)
+            except Exception as e:  # noqa: BLE001
+                print(f"  (the live view failed: {type(e).__name__}: {e})")
+        return frame
+
+    taker = ViewTaker(take, kept, ask)
     previous = h.confirm
     h.confirm = taker
     try:
@@ -450,6 +601,14 @@ def record_session(args: argparse.Namespace) -> None:
         raise SystemExit(
             "stopped: --object LABEL DIAMETER_MM HEIGHT_MM, --target, --sheet-scale (the bar's length / 100 mm)"
         )
+    live = None
+    if args.live is not None:
+        import torch
+
+        device = "mps" if torch.backends.mps.is_available() else "cpu"
+        print(f"the live view: loading {args.live} and DINOv2 on {device} ...", flush=True)
+        live = LiveView(args.live, args.live_head, device)
+        print(f"  showing {live.name}")
     h = api.Harness(endpoint=args.endpoint)
     state = folder / "workspace.pkl"
     if state.is_file():
@@ -475,6 +634,7 @@ def record_session(args: argparse.Namespace) -> None:
                 args.max_vel,
                 args.assume_estimate,
                 stands_on=args.target,
+                live=live,
             )
             state.write_bytes(pickle.dumps(h.state()))
             if record is None:
@@ -587,6 +747,20 @@ def across_frames(frames: Sequence[Frame], est: Mapping[str, np.ndarray]) -> dic
     }
 
 
+def fit_in_pinch(fit: tuple[np.ndarray, np.ndarray, float, float], root_from_pinch: np.ndarray) -> np.ndarray:
+    """A head fit (bottom center, axis (root), radius, height) as a prior in a pinch frame (8: center, axis, r, h)."""
+    bottom, axis, radius, height = fit
+    pinch_from_root = np.linalg.inv(root_from_pinch)
+    center = np.asarray(bottom) + np.asarray(axis) * height / 2
+    return np.concatenate(
+        [
+            pinch_from_root[:3, :3] @ center + pinch_from_root[:3, 3],
+            pinch_from_root[:3, :3] @ axis,
+            [radius, height],
+        ]
+    )
+
+
 def head_fit_priors(frames: Sequence[Frame], records: Sequence[Placement]) -> np.ndarray:
     """Each frame's real head fit as a prior (N, 8: center, axis, radius, height; its pinch frame)."""
     out = []
@@ -594,18 +768,7 @@ def head_fit_priors(frames: Sequence[Frame], records: Sequence[Placement]) -> np
         fit = records[f.spot].head_fit
         if fit is None:  # (every spot with frames was fitted first: `run_placement`)
             raise ValueError(f"spot {records[f.spot].spot} has frames but no head fit")
-        bottom, axis, radius, height = fit
-        pinch_from_root = np.linalg.inv(f.view.root_from_pinch)
-        center = bottom + axis * height / 2
-        out.append(
-            np.concatenate(
-                [
-                    pinch_from_root[:3, :3] @ center + pinch_from_root[:3, 3],
-                    pinch_from_root[:3, :3] @ axis,
-                    [radius, height],
-                ]
-            )
-        )
+        out.append(fit_in_pinch(fit, f.view.root_from_pinch))
     return np.array(out)
 
 
@@ -796,6 +959,13 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--assume-estimate", action="store_true", help="the spot as the head's fit (a rehearsal)"
     )
+    parser.add_argument(
+        "--live",
+        type=Path,
+        default=None,
+        help="a heads.pt: show each wrist frame with the estimates (LiveView)",
+    )
+    parser.add_argument("--live-head", default=None, help=f"the head --live shows (default {LIVE_HEAD})")
     parser.add_argument("--evaluate", action="store_true")
     parser.add_argument("--heads", type=Path, action="append", default=[])
     parser.add_argument("--out", type=Path)
