@@ -340,7 +340,7 @@ def test_the_camera_augmentation_keeps_the_frame_and_draws_its_effects():
     from lerobot.felix_jr.sim2real.probe_train import camera_augment
 
     grey = torch.full((16, 168, 224, 3), 128, dtype=torch.uint8)
-    out = camera_augment(grey, torch.Generator().manual_seed(0))
+    out = camera_augment(grey, generator=torch.Generator().manual_seed(0))
     assert out.shape == grey.shape and out.dtype == torch.uint8
     f = out.float()
     assert abs(f.mean().item() - 128) < 12 and f.std().item() < 20
@@ -350,8 +350,26 @@ def test_the_camera_augmentation_keeps_the_frame_and_draws_its_effects():
 
     edge = torch.zeros(16, 168, 224, 3, dtype=torch.uint8)
     edge[:, :, 112:] = 255
-    soft = camera_augment(edge, torch.Generator().manual_seed(1)).float()
+    soft = camera_augment(edge, generator=torch.Generator().manual_seed(1)).float()
     step = (soft[:, 60:108, 113] - soft[:, 60:108, 110]).mean()  # (the jump across the edge, 3 px apart)
     assert step < 250  # (sharp: 255)
-    again = camera_augment(edge, torch.Generator().manual_seed(1)).float()
+    again = camera_augment(edge, generator=torch.Generator().manual_seed(1)).float()
     assert torch.equal(soft, again)
+
+
+def test_the_camera_augmentation_resizes_and_never_waits_on_the_device():
+    """`camera_augment` to a size: frames of that size back (noise and JPEG before the resize, the optics after); its
+    work never reads a value back to the host (a CUDA synchronization's check, where CUDA is)."""
+    from lerobot.felix_jr.sim2real.probe_train import camera_augment
+
+    frames = torch.randint(0, 255, (4, 336, 448, 3), dtype=torch.uint8)
+    out = camera_augment(frames, (224, 168), generator=torch.Generator().manual_seed(2))
+    assert out.shape == (4, 168, 224, 3) and out.dtype == torch.uint8
+    if torch.cuda.is_available():
+        gpu = frames.cuda()
+        camera_augment(gpu, (224, 168))  # (warm: the first call's allocations)
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            camera_augment(gpu, (224, 168))
+        finally:
+            torch.cuda.set_sync_debug_mode("default")

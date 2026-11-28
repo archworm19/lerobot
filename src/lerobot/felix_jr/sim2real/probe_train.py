@@ -408,18 +408,26 @@ def jpeg(x: torch.Tensor, quality: torch.Tensor) -> torch.Tensor:
     return (torch.einsum("ij,bjhw->bihw", inv, back) / 255.0).clamp(0, 1)
 
 
-def camera_augment(rgb: torch.Tensor, generator: torch.Generator | None = None) -> torch.Tensor:
-    """uint8 frames (B, H, W, 3) through what the real wrist camera does to its frames, in its order, each drawn.
+def camera_augment(
+    rgb: torch.Tensor, size: tuple[int, int] | None = None, generator: torch.Generator | None = None
+) -> torch.Tensor:
+    """uint8 frames (B, H, W, 3) through what the real wrist camera does to its frames, resized to `size` (W, H).
 
-    The optics: a little radial distortion left over after the undistortion (k1 within +-0.02, half the frames),
-    vignetting (the corners down to 0.65-1 of the centre), defocus (a Gaussian, sigma up to 2 px at 448 x 336: the real frames are soft) and now
-    and then motion blur (a short line, 1-5 px, any direction, a fifth of the frames). The sensor: noise growing with
-    the light (shot) on a floor (read). The camera's MJPEG and the server's re-encoding: JPEG at quality 30-95 (ours a little lighter than OpenCV's at one quality; four
-    fifths of the frames; `jpeg`, on the frames' device). Apply at the recorded size, before `resized` (the real
-    frames are compressed at 640 x 480 before they are undistorted and resized), then `augment` (the colours).
+    The real path: the sensor (noise growing with the light, shot, on a floor, read) and the camera's MJPEG and the
+    server's JPEG at the camera's resolution, then undistorted and resized; so here noise and JPEG (quality 30-95, four
+    fifths of the frames; `jpeg`) at the recorded size, then the area resize to `size` (`resized`'s), then the optics,
+    linear, so as well after the resize (and 4x cheaper): a little radial distortion left over after the undistortion (k1
+    within +-0.02, half the frames), vignetting (the corners down to 0.65-1 of the centre), defocus (a Gaussian, sigma up
+    to 2 px at 448 x 336, as much at this size) and now and then motion blur (a line, 1-5 px at 448 x 336, any direction,
+    a fifth of the frames). Then `augment` (the colours).
+
+    Every effect on every frame (a frame without one: its strength nothing, an identity), blended by masks: nothing read
+    back to the host, no data-dependent shapes, so the GPU never waits on the step (the first version's branches and
+    masked indexing kept it idle half the time: 2026-11-28).
     """
     b, h, w, _ = rgb.shape
     dev = rgb.device
+    out_w, out_h = size if size is not None else (w, h)
 
     def u(lo: float, hi: float, *shape: int) -> torch.Tensor:
         return lo + (hi - lo) * torch.rand(b, *shape, device=dev, generator=generator)
@@ -427,7 +435,22 @@ def camera_augment(rgb: torch.Tensor, generator: torch.Generator | None = None) 
     def chance(p: float) -> torch.Tensor:
         return torch.rand(b, device=dev, generator=generator) < p
 
+    # the sensor and the compression, at the recorded size
     x = rgb.permute(0, 3, 1, 2).float() / 255.0  # (B, 3, H, W)
+    shot, read = u(0.0, 0.004)[:, None, None, None], u(0.0, 0.012)[:, None, None, None]
+    noise = torch.randn(x.shape, device=dev, generator=generator)
+    x = (x + noise * torch.sqrt(shot * x.clamp(min=0) + read**2)).clamp(0, 1)
+    quality = 30 + 65 * torch.rand(b, device=dev, generator=generator)
+    x = torch.where(chance(0.8)[:, None, None, None], jpeg(x, quality), x)
+    # the resize, as the real frames'
+    if (out_h, out_w) != (h, w):
+        down = out_w < w
+        x = nn.functional.interpolate(
+            x, size=(out_h, out_w), mode="area" if down else "bilinear", align_corners=None if down else False
+        )
+    h, w = out_h, out_w
+    scale = h / 336  # (the optics' sizes given at 448 x 336)
+    # the optics, at this size
     ys, xs = torch.meshgrid(
         torch.linspace(-1, 1, h, device=dev), torch.linspace(-1, 1, w, device=dev), indexing="ij"
     )
@@ -435,46 +458,34 @@ def camera_augment(rgb: torch.Tensor, generator: torch.Generator | None = None) 
         1 + (w / h) ** 2
     )  # (1, H, W): 0 at the centre, 1 at a corner
     k1 = u(-0.02, 0.02) * chance(0.5)
-    scale = 1 + k1[:, None, None] * r2
-    grid = torch.stack([xs[None] * scale, ys[None] * scale], dim=-1)
+    warp = 1 + k1[:, None, None] * r2
+    grid = torch.stack([xs[None] * warp, ys[None] * warp], dim=-1)
     x = nn.functional.grid_sample(x, grid, mode="bilinear", padding_mode="border", align_corners=True)
     x = x * (1 - u(0.0, 0.35)[:, None, None, None] * r2[:, None])  # vignetting
-    sigma = u(0.0, 2.0) * h / 336
-    k = _gaussian(sigma, radius=5)  # (B, 11): separable, per frame (as groups)
+    k = _gaussian(
+        u(0.0, 2.0) * scale, radius=5
+    )  # (B, 11): separable, per frame (as groups; sigma 0: an identity)
     rad = k.shape[1] // 2
-    y = x.reshape(1, b * 3, h, w)
     kx = k.repeat_interleave(3, dim=0)[:, None, None, :]
+    y = x.reshape(1, b * 3, h, w)
     y = nn.functional.conv2d(nn.functional.pad(y, (rad, rad, 0, 0), mode="replicate"), kx, groups=b * 3)
     y = nn.functional.conv2d(
         nn.functional.pad(y, (0, 0, rad, rad), mode="replicate"), kx.transpose(2, 3), groups=b * 3
     )
     x = y.reshape(b, 3, h, w)
-    moving = chance(0.2)
-    if moving.any():  # (a line kernel: 1-5 px long, any direction)
-        n = int(moving.sum())
-        size = 7
-        t = torch.arange(size, device=dev, dtype=torch.float32) - size // 2
-        angle = u(0.0, torch.pi)[moving]
-        length = u(1.0, 5.0)[moving] * h / 336
-        yy, xx = torch.meshgrid(t, t, indexing="ij")
-        along = xx[None] * torch.cos(angle)[:, None, None] + yy[None] * torch.sin(angle)[:, None, None]
-        across = -xx[None] * torch.sin(angle)[:, None, None] + yy[None] * torch.cos(angle)[:, None, None]
-        line = ((along.abs() <= length[:, None, None] / 2) & (across.abs() <= 0.5)).float()
-        line = line / line.sum(dim=(1, 2), keepdim=True).clamp(min=1.0)
-        z = x[moving].reshape(1, n * 3, h, w)
-        kl = line.repeat_interleave(3, dim=0)[:, None]
-        z = nn.functional.conv2d(nn.functional.pad(z, (3, 3, 3, 3), mode="replicate"), kl, groups=n * 3)
-        x[moving] = z.reshape(n, 3, h, w)
-    shot, read = u(0.0, 0.004)[:, None, None, None], u(0.0, 0.012)[:, None, None, None]
-    noise = torch.randn(x.shape, device=dev, generator=generator)
-    x = x + noise * torch.sqrt(shot * x.clamp(min=0) + read**2)
-    x = x.clamp(0, 1)
-    compressed = chance(0.8)
-    if compressed.any():  # (the camera's MJPEG and the server's JPEG: each frame its own quality)
-        quality = 30 + 65 * torch.rand(int(compressed.sum()), device=dev, generator=generator)
-        x[compressed] = jpeg(x[compressed], quality)
-    out = (x * 255).round().to(torch.uint8)
-    return out.permute(0, 2, 3, 1).contiguous()
+    # motion blur: a line kernel a frame, 1-5 px (at 448 x 336) for a fifth of them, a point (none) for the rest
+    side = 7
+    t = torch.arange(side, device=dev, dtype=torch.float32) - side // 2
+    angle = u(0.0, torch.pi)
+    length = torch.where(chance(0.2), u(1.0, 5.0) * scale, torch.zeros(b, device=dev))
+    yy, xx = torch.meshgrid(t, t, indexing="ij")
+    along = xx[None] * torch.cos(angle)[:, None, None] + yy[None] * torch.sin(angle)[:, None, None]
+    across = -xx[None] * torch.sin(angle)[:, None, None] + yy[None] * torch.cos(angle)[:, None, None]
+    line = ((along.abs() <= length[:, None, None] / 2) & (across.abs() <= 0.5)).float()
+    line = line / line.sum(dim=(1, 2), keepdim=True).clamp(min=1.0)
+    z = nn.functional.pad(x.reshape(1, b * 3, h, w), (3, 3, 3, 3), mode="replicate")
+    x = nn.functional.conv2d(z, line.repeat_interleave(3, dim=0)[:, None], groups=b * 3).reshape(b, 3, h, w)
+    return (x.clamp(0, 1) * 255).round().to(torch.uint8).permute(0, 2, 3, 1).contiguous()
 
 
 class FrameBatches(torch.utils.data.Dataset):
@@ -917,11 +928,8 @@ def train(
                 break
             waited += time.perf_counter() - fetched
             rgb = frames.to(device, non_blocking=True)
-            if (
-                camera_augmented
-            ):  # (at the recorded size, before the resize: as the real frames are compressed)
-                rgb = camera_augment(rgb)
-            rgb = resized(rgb, size)
+            # (the camera's noise and JPEG at the recorded size, then the resize: `camera_augment` does both)
+            rgb = camera_augment(rgb, size) if camera_augmented else resized(rgb, size)
             idx = idx.to(device, non_blocking=True)
             target, seen = labels["targets"][idx], labels["visible"][idx]
             prior = prior_z = None
