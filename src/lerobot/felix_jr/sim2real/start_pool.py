@@ -210,13 +210,11 @@ class StartPool:
 _sampler: Any = None
 
 
-def _init(model_path: str, bank_path: str, placements: "set[int] | None" = None, config: Any = None) -> None:
+def _init(model_path: str, bank_path: str, placements: "set[int] | None" = None) -> None:
     global _sampler
     from .starts import StartSampler
 
-    _sampler = StartSampler(
-        XleRobotModel.load(Path(model_path)), Path(bank_path), config=config, placements=placements
-    )
+    _sampler = StartSampler(XleRobotModel.load(Path(model_path)), Path(bank_path), placements=placements)
 
 
 def _draw(task: tuple[str, int]) -> dict[str, Any]:
@@ -244,21 +242,17 @@ def draw_pool(
     seed: int = 0,
     workers: int = 1,
     placements: "set[int] | None" = None,
-    config: Any = None,
 ) -> StartPool:
-    """`per_pool` starts of each pool from the bank's anchors (`placements`' only, if given), on `workers` processes.
-
-    `config`: how starts are drawn (`starts.StartConfig`; default its defaults, the sessions' fits).
-    """
+    """`per_pool` starts of each pool from the bank's anchors (`placements`' only, if given), on `workers` processes."""
     tasks = [(pool, seed * 1_000_003 + i) for pool, n in per_pool.items() for i in range(n)]
     if workers > 1:
         ctx = multiprocessing.get_context("spawn")
         with ctx.Pool(
-            workers, initializer=_init, initargs=(str(model_path), str(bank_path), placements, config)
+            workers, initializer=_init, initargs=(str(model_path), str(bank_path), placements)
         ) as pool:
             rows = pool.map(_draw, tasks, chunksize=8)
     else:
-        _init(str(model_path), str(bank_path), placements, config)
+        _init(str(model_path), str(bank_path), placements)
         rows = [_draw(t) for t in tasks]
     stack = {
         kind: {name: np.stack([r[kind][name] for r in rows]) for name in rows[0][kind]}
@@ -276,34 +270,6 @@ def draw_pool(
         Cylinder.SHAPE,
         np.array([r["perception"] for r in rows]),
     )
-
-
-def start_config(
-    mean: Sequence[float] | None = None,
-    std: Sequence[float] | None = None,
-    perception_width: float | None = None,
-    execution_width: float | None = None,
-) -> Any:
-    """`starts.StartConfig` with the attack's offsets changed (along, across, up; m), the rest its defaults.
-
-    For a pool that is only data (the vision probe's views wider than the sessions' misses: `probe_data`), not the
-    teacher's starts.
-    """
-    from dataclasses import replace
-
-    from .starts import StartConfig
-
-    config = StartConfig()
-    keys = ("along", "across", "up")
-    if mean is not None:
-        config = replace(config, perception_mean_m=dict(zip(keys, map(float, mean), strict=True)))
-    if std is not None:
-        config = replace(config, perception_std_m=dict(zip(keys, map(float, std), strict=True)))
-    if perception_width is not None:
-        config = replace(config, perception_width=float(perception_width))
-    if execution_width is not None:
-        config = replace(config, execution_width=float(execution_width))
-    return config
 
 
 def placement_coordinate(placement: Mapping[str, Any], base_xy: Sequence[float], key: str) -> float:
@@ -391,30 +357,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument(
         "--plot-only", action="store_true", help="only the plot (a split previewed): no pools drawn"
     )
-    parser.add_argument(
-        "--perception-mean",
-        type=float,
-        nargs=3,
-        metavar=("ALONG", "ACROSS", "UP"),
-        help="the attack's offset from the grasp, its mean (m, the gripper's frame; default the sessions' fit)",
-    )
-    parser.add_argument(
-        "--perception-std",
-        type=float,
-        nargs=3,
-        metavar=("ALONG", "ACROSS", "UP"),
-        help="its spread (m; default the sessions' fit: 0.007 0.007 0.003); times --perception-width",
-    )
-    parser.add_argument(
-        "--perception-width", type=float, default=None, help="the spread's scale (default 1.5)"
-    )
-    parser.add_argument(
-        "--execution-width", type=float, default=None, help="the joints' spread's scale (default 1.5)"
-    )
     args = parser.parse_args(argv)
-    starts_config = start_config(
-        args.perception_mean, args.perception_std, args.perception_width, args.execution_width
-    )
     per_pool = {k: int(v) for k, v in (item.split("=") for item in args.per_pool)}
     unknown = set(per_pool) - set(POOLS)
     if unknown:
@@ -465,9 +408,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         if args.plot_only:
             return
     for out, counts_wanted, placements in jobs:
-        pool = draw_pool(
-            args.model, args.bank, counts_wanted, args.seed, args.workers, placements, starts_config
-        )
+        pool = draw_pool(args.model, args.bank, counts_wanted, args.seed, args.workers, placements)
         pool.save(out)
         counts = {p: int((pool.pool == p).sum()) for p in POOLS}
         which = "all" if placements is None else len(placements)

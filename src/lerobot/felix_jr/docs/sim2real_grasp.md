@@ -867,11 +867,11 @@ gripper's axis (`iter3_separate`, the truth as prior; the head's prior the same)
   the pinch point's height on the object 0.59-1.31 of its height (the sessions 1.13-1.56: the harness's side grasps,
   seen from 3-8 cm back along their downward approach, put the gripper ~3.5 cm higher on the object than the bank's
   attack starts do).
-- **A data pool for the views** (`start_pool --perception-mean/--perception-std/--perception-width/
-  --execution-width`: the attack pool's offset from the grasp, only for data, the teacher's pools unchanged): mean
-  along -3 cm, up +2.5 cm, spread 2 / 1.5 / 2 cm (along, across, up), the joints' spread x2: the distance 6.2-14.6 cm,
-  the pinch point's height 0.74-1.88 (the sessions inside both). The other pools (at the object, in the jaws, lifted)
-  keep the near and held frames: one pool, one `probe_data` run of short episodes (`--steps`, `--every`).
+- **A data pool for the views** (CPU; run `20261128_124118`'s, v224's data; its options removed 2026-11-28, superseded
+  by `ViewNoise` below, the same views drawn on the GPU at each reset; the code at commits `45a10d690`-`f76d67118`): the
+  attack pool's offset from the grasp, only for data, mean along -3 cm, up +2.5 cm, spread 2 / 1.5 / 2 cm (along,
+  across, up), the joints' spread x2: the distance 6.2-14.6 cm, the pinch point's height 0.74-1.88 (the sessions inside
+  both). The other pools (at the object, in the jaws, lifted) keep the near and held frames.
 - **Two resolutions from one recording.** The heads read frames of their spec's size (`HeadSpec.size`, `--size`; the
   patch grid and the refinement heads' camera follow: `refine_heads.sim_camera(image)`); `probe_train` resizes on the
   GPU from what was recorded (area-averaged down: `resized`), so frames recorded at 448 x 336 train heads at 224 x 168
@@ -879,22 +879,17 @@ gripper's axis (`iter3_separate`, the truth as prior; the head's prior the same)
   checked on the renders at 448 x 336 too (`test_probe_data_smoke`, IoU > 0.95); `probe_real.prepare`, `estimate`,
   `probe_session --evaluate` and `--live`, `probe_twin --size` take the heads' sizes.
 
-The pod run:
+The pod run, now (the views on the GPU, `ViewNoise`; an ordinary pool, `multi2`'s train and test):
 
 ```bash
-# the pool (CPU, ~10 min on 6 workers for 16k; the split as multi2's: by placement, seed 0)
-python -m lerobot.felix_jr.sim2real.start_pool <banks>/multi2.jsonl <pools>/views.npz --holdout 0.15 \
-    --per-pool attack=8192 at_object=4096 in_jaws=4096 lifted=2048 --test-per-pool 1024 --workers 16 \
-    --perception-mean -0.03 0 0.025 --perception-std 0.02 0.015 0.02 --perception-width 1 --execution-width 2
 # the frames at 448 x 336 (~450 kB each: ~90k train ~40 GB, ~8k test), short episodes, 3 frames each
 python -m lerobot.felix_jr.sim2real.probe_data <run 20261125_154528>/train --checkpoint model_600.pt \
-    --pool <pools>/views_train.npz --out <data>/views448 --worlds 1024 --rounds 30 --steps 24 --every 8 \
-    --size 448 336 --appearance
-python -m lerobot.felix_jr.sim2real.probe_data ... --pool <pools>/views_test.npz --out <data>/views448_test --rounds 3 ...
-# the heads (r2's), at each size
+    --pool <pools>/multi2_train.npz --out <data>/views448 --worlds 1024 --rounds 30 --steps 24 --every 8 \
+    --size 448 336 --appearance --view-mean -0.03 0 0.025 --view-std 0.02 0.015 0.02 --joint-noise-deg 2 2 2 3 4
+python -m lerobot.felix_jr.sim2real.probe_data ... --pool <pools>/multi2_test.npz --out <data>/views448_test --rounds 3 ...
+# the heads (r2's), at each size, the knocked objects' frames left out
 python -m lerobot.felix_jr.sim2real.probe_train --train <data>/views448 --test <data>/views448_test \
-    --heads refine2 --size 224 168 --out <out>/v224 --workers 8
-python -m lerobot.felix_jr.sim2real.probe_train ... --size 448 336 --batch 256 --out <out>/v448
+    --heads refine2 --size 224 168 --max-moved-m 0.01 --max-tilt-deg 10 --out <out>/v224 --workers 8
 ```
 
 Then at home: `probe_twin` (`--size 448 336`) and `scratch/twin_eval.py` (the views' share), `probe_session --evaluate`
