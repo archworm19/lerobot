@@ -10,6 +10,15 @@ D1 below. The student's eyes are the probe (v224 for now: 9-16 mm on the real se
 cylinder, filtered across frames (the running mean, reset at contact), and proprioception, so the probe's later
 improvements carry over without retraining the student's machinery.
 
+**Step (a), the data (built 2026-11-28):** `probe_data` records with each frame the teacher's action at the state the
+frame shows (its Gaussian's mean: the action executed next, before the exploration noise), the actor's whole
+observation (`obs`; its columns by term in the summary's `actor_terms`: the student swaps `object_in_root`,
+`object_in_pinch` and `object_size` for its estimate; the teacher's own carry its observation noise, a mm or so), the
+episode (`episode`: runs of consecutive frames, `--every 1`, split at resets) and the teacher's action spread
+(`action_std`: the loss's weights). Next: (b) the student's training on it (the frozen probe, its estimate filtered
+across a run's frames, the teacher's actor as the start, the squared error weighted by 1/std^2), (c) the student in
+`probe_loop`'s closed loop.
+
 ## What the papers did
 
 **OmniReset** ("Emergent Dexterity via Diverse Resets and Large-Scale Reinforcement Learning", arXiv 2603.15789; our

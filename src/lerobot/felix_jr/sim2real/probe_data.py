@@ -35,11 +35,29 @@ import torch
 
 from . import mjlab_object as obj, mjlab_task as task
 from .pool_reset import pool_reset
+from .probe_loop import term_slices
 from .render_bench import SENSOR, camera_cfg
 from .start_pool import POOLS
 from .videos import make_video_env
 
 MJ_OBJ_GEOM = 5  # (mujoco.mjtObj.mjOBJ_GEOM: the segmentation's object type for geoms)
+
+
+def policy_std(policy: Any) -> list[float] | None:
+    """The teacher's action spread (std per action) from its distribution module (rsl_rl's), None if it has none."""
+    import torch
+
+    dist = getattr(policy, "distribution", None)
+    if dist is None:
+        return None
+    lo, hi = dist.std_range
+    if hasattr(dist, "std_param"):
+        std = dist.std_param.clamp(lo, hi)
+    elif hasattr(dist, "log_std_param"):
+        std = torch.exp(dist.log_std_param.clamp(*dist.log_std_range))
+    else:
+        return None
+    return [float(v) for v in std.detach().cpu()]
 
 
 def object_share(env: Any, cyl: obj.MjlabCylinder) -> torch.Tensor:
@@ -114,18 +132,27 @@ def record(
             "step",
             "world",
             "round",
+            "episode",
+            "action",
+            "obs",
         )
     }
     pool_index = {p: i for i, p in enumerate(POOLS)}
     started, at = time.perf_counter(), 0
     world = np.arange(worlds)
+    episode = torch.zeros(worlds, dtype=torch.long, device=device)
     with torch.inference_mode():
         for r in range(rounds):
             scale = noise * torch.rand(worlds, 1, device=device)
             obs, _ = wrapped.reset()
+            action = policy(obs)
             for k in range(steps):
+                obs, _, dones, _ = wrapped.step(action + scale * torch.randn_like(action))
+                episode += dones.to(
+                    torch.long
+                )  # (a world that ended starts its next episode: runs split there)
+                # the teacher's action at the state the frame shows (its mean: the inference policy's), executed next
                 action = policy(obs)
-                obs, _, _, _ = wrapped.step(action + scale * torch.randn_like(action))
                 if k % every:
                     continue
                 frames[at : at + worlds] = env.scene.sensors[SENSOR].data.rgb.cpu().numpy()
@@ -151,6 +178,9 @@ def record(
                 labels["step"].append(env.episode_length_buf.cpu().numpy().copy())
                 labels["world"].append(world)
                 labels["round"].append(np.full(worlds, r))
+                labels["episode"].append(episode.cpu().numpy().copy())
+                labels["action"].append(action.float().cpu().numpy().copy())
+                labels["obs"].append(obs["actor"].float().cpu().numpy().copy())
             print(f"round {r + 1}/{rounds}: {at} frames ({time.perf_counter() - started:.0f} s)", flush=True)
     frames.flush()
     arrays = {k: np.concatenate(v) for k, v in labels.items()}
@@ -163,6 +193,10 @@ def record(
         "noise": noise,
         "appearance": appearance,
         "view_noise": view_noise,
+        # the actor's observation's columns by term (`obs`; the student replaces the object's with its estimate), the
+        # teacher's action spread (its Gaussian's std: a loss weighting each action by it is the KL's)
+        "actor_terms": {name: [sl.start, sl.stop] for name, sl in term_slices(env).items()},
+        "action_std": policy_std(policy),
         "shadows": shadows,
         "every": every,
         "seconds": time.perf_counter() - started,
