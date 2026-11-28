@@ -588,6 +588,10 @@ def record_session(args: argparse.Namespace) -> None:
     records = load(args.name) if path.is_file() else []
     if records and any(r.item != item for r in records):
         raise SystemExit(f"{path} has another object ({records[0].item}): a new session")
+    if records and any(r.target != args.target for r in records):
+        raise SystemExit(
+            f"{path} was recorded on the {records[0].target}, not the {args.target}: a new session name"
+        )
     under = (
         "the calibration's ChArUco board (9 x 7, 25 mm), the object centered on its middle square"
         if args.target == "charuco"
@@ -631,6 +635,9 @@ def record_session(args: argparse.Namespace) -> None:
     try:
         for k, xy in enumerate(spots, start=1):
             if k in done:
+                print(
+                    f"spot {k} is done in this session already: skipped (a new session name to record it again)"
+                )
                 continue
             print(f"\n=== spot {k} of {len(spots)} ===")
             record = run_placement(
