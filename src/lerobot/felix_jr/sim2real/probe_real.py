@@ -384,7 +384,7 @@ def sheet(frames: Sequence[RealFrame], est: dict[str, np.ndarray], title: str, u
             )
             cv2.putText(
                 img,
-                f"red: r {r:.0f} h {h:.0f} mm (true d {MEASURED_DIAMETER_MM[f.session]:.0f})",
+                f"red: r {r:.0f} h {h:.0f} mm (true d {MEASURED_DIAMETER_MM.get(f.session, 2000 * f.head_fit[2]):.0f})",
                 (5, 28),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.4,

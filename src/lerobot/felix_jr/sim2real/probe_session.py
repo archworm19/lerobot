@@ -690,7 +690,7 @@ def evaluate(args: argparse.Namespace) -> None:
                     picture = sheet(
                         shown, {k: v[idx] for k, v in est.items()}, f"spot {spot}: {name} red, truth blue"
                     )
-                    cv2.imwrite(str(out_dir / f"spot{spot}.png"), cv2.cvtColor(picture, cv2.COLOR_RGB2BGR))
+                    cv2.imwrite(str(out_dir / f"spot{spot}.png"), picture)  # (`sheet` draws in BGR)
     (out_dir / "probe_session.json").write_text(json.dumps(result, indent=1))
     print(f"wrote {out_dir / 'probe_session.json'}")
 
