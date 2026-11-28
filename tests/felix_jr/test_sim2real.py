@@ -236,3 +236,25 @@ def test_the_xlerobot_fingers_are_the_default_and_their_tips_meet_on_the_pinch_p
     pinch = scene.d.site(robot.PINCH).xpos
     for name in (robot.FINGER_FIXED, robot.FINGER_MOVING):
         assert np.linalg.norm(_world_vertices(scene.m, scene.d, name) - pinch, axis=1).min() < 1e-6, name
+
+
+def test_each_jaw_draws_the_end_that_holds_its_finger():
+    """The jaws' ends that clamp the fingers' bases (`robot.JAW_HOLDER_MM`): black boxes on the jaws, drawn, never
+    collided with (the grasps' contacts are the pads'), about each finger's base."""
+    pytest.importorskip("pinocchio")
+    mujoco = pytest.importorskip("mujoco")
+    from lerobot.felix_jr.calibration.xle_robot_model import XleRobotModel
+    from lerobot.felix_jr.harness import api
+    from lerobot.felix_jr.sim2real import robot
+    from lerobot.felix_jr.sim2real.scene import build
+
+    scene = build(XleRobotModel.load(api.MODEL), "right", ())
+    m, d = scene.m, scene.d
+    for name, body in ((robot.FINGER_FIXED, "gripper"), (robot.FINGER_MOVING, "moving_jaw_so101_v1")):
+        g = m.geom(f"{name}_holder")
+        assert m.body(m.geom_bodyid[g.id]).name == body
+        assert g.contype == 0 and g.conaffinity == 0 and g.group == robot.VISUAL_GROUP
+        assert g.rgba[:3].max() < 0.1
+        # about the finger's base: the holder's centre within its length of the finger body's origin (the pivot)
+        finger = d.xpos[m.body(robot.FINGER_BODIES[name]).id]
+        assert np.linalg.norm(d.geom_xpos[g.id] - finger) < robot.JAW_HOLDER_MM[name] / 1000 + 0.02
