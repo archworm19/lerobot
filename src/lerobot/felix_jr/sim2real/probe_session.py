@@ -280,29 +280,35 @@ def run_placement(
 
     radius = item.diameter / 2
     record = Placement(spot, xy, item, sheet_scale, note, stands_on, time=time.time())
-    capture = h.call(
-        "place_object",
-        xy[0],
-        xy[1],
-        item.diameter,
-        item.height,
-        f"spot {spot}: " + ("the board's middle square" if stands_on == "charuco" else "the sheet's ticks"),
-    )
-    if capture is None:
-        return None
-    scene = capture.scene
-    k_head = np.array([[scene.fx, 0.0, scene.ppx], [0.0, scene.fy, scene.ppy], [0.0, 0.0, 1.0]])
-    seen = target_sheet.detect_target(stands_on, scene.color, k_head, scale=sheet_scale)
-    if seen is not None:
-        record.root_from_sheet_head = capture.x_root_camera @ seen.camera_from_sheet
-    if assume_estimate:
-        target = Object(item.label, {"body": Cylinder.upright(np.array([*xy, table_z]), item.height, radius)})
-        target = h.ws[h.ws.add(target, "assumed", parents=(h.ws.require_id(capture),))]
-    else:
-        view = h.call("full_view", capture)
-        marks = fit_marks(view, xy, radius, item.height, table_z)
-        target = h.call("fit_cylinder", view, marks, "up", item.label, radius)
-    cylinder = target.part()
+    what = "the board's middle square" if stands_on == "charuco" else "the sheet's ticks"
+    if stands_on == "charuco":
+        print(
+            "  lay the board with its middle square under the outline, then stand the object on that square"
+        )
+    while True:
+        capture = h.call("place_object", xy[0], xy[1], item.diameter, item.height, f"spot {spot}: {what}")
+        if capture is None:
+            return None
+        scene = capture.scene
+        k_head = np.array([[scene.fx, 0.0, scene.ppx], [0.0, scene.fy, scene.ppy], [0.0, 0.0, 1.0]])
+        seen = target_sheet.detect_target(stands_on, scene.color, k_head, scale=sheet_scale)
+        record.root_from_sheet_head = None if seen is None else capture.x_root_camera @ seen.camera_from_sheet
+        if assume_estimate:
+            target = Object(
+                item.label, {"body": Cylinder.upright(np.array([*xy, table_z]), item.height, radius)}
+            )
+            target = h.ws[h.ws.add(target, "assumed", parents=(h.ws.require_id(capture),))]
+        else:
+            view = h.call("full_view", capture)
+            marks = fit_marks(view, xy, radius, item.height, table_z)
+            target = h.call("fit_cylinder", view, marks, "up", item.label, radius)
+        cylinder = target.part()
+        problem = misplaced(cylinder.bottom_root[0], record.root_from_sheet_head, what)
+        if problem is None or assume_estimate:
+            break
+        print(f"  {problem}")
+        if ask("  place it again? [Y/n] ").strip().lower().startswith("n"):
+            break
     record.head_fit = (
         np.asarray(cylinder.bottom_root[0]),
         np.asarray(cylinder.axis_root[0]),
@@ -310,11 +316,15 @@ def run_placement(
         float(cylinder.height[0]),
     )
     print("  planning (grasp_candidates: ~1-2 min) ...", flush=True)
-    candidates = h.call("grasp_candidates", target, capture, arms=(ARM,), where=SIDE_GRASPS)
+    candidates = h.call("grasp_candidates", target, capture, arms=(ARM,), where=SIDE_GRASPS, n=10)
     if not candidates.candidates:
         record.outcome = f"no grasp: {json.dumps(candidates.rejected_by_reason())}"
         return record
-    best = candidates["A"]
+    best = camera_above(h.model, candidates.candidates)
+    if best is None:
+        record.outcome = "no side grasp with the wrist camera above the jaws"
+        return record
+    print(f"  views around grasp {best.name} (the wrist camera above the jaws)")
     stage = best.claw.root_from_attack.copy()
     stage[2, 3] += STAGE_UP_M
     labels = [view_label(k) for k in range(len(VIEWS))]
@@ -362,14 +372,55 @@ def run_placement(
     return record
 
 
+# the object this far (across the table) from the target's middle, as the head sees both: not on it. The head's fit
+# is 1-3 cm off as a rule (`object_grasping.md`); probe1_cyl50's spot 2, the object on the board's edge: 9 cm
+MISPLACED_M = 0.04
+CAMERA_ABOVE_M = 0.02  # the wrist camera this much above the pinch point at the attack point, at least
+
+
+def misplaced(bottom_root: np.ndarray, root_from_target: np.ndarray | None, what: str) -> str | None:
+    """Why the object is not on its target as the head sees them (None: it is, as far as the head can tell)."""
+    if root_from_target is None:
+        return f"the head does not see the target ({what}) in its picture"
+    off = float(np.linalg.norm(np.asarray(bottom_root)[:2] - root_from_target[:2, 3]))
+    if off > MISPLACED_M:
+        return f"the object is {100 * off:.0f} cm from {what} as the head sees them (more than {100 * MISPLACED_M:.0f})"
+    return None
+
+
+def camera_above(model: Any, candidates: Sequence[Any]) -> Any:
+    """The best candidate with the wrist camera above the jaws at its attack point (None: none).
+
+    Upside down (the camera under the jaws) the camera sees the table edge on: no target in view (probe1_cyl50's spot
+    1), and the object upside down, as the probe never saw it in training.
+    """
+    from lerobot.felix_jr.harness.grasping import wrist_camera_position
+
+    for candidate in candidates:
+        camera = wrist_camera_position(model, ARM, candidate.attack)
+        if camera is not None and camera[2] > candidate.attack.root_from_pinch[2, 3] + CAMERA_ABOVE_M:
+            return candidate
+    return None
+
+
 def save(records: Sequence[Placement], path: Path) -> None:
     """The session's records, all of them (rewritten after every spot)."""
     path.write_bytes(pickle.dumps(list(records)))
 
 
+class _Unpickler(pickle.Unpickler):  # nosec B301: our own sessions' files
+    """Reads records pickled by the script run as `__main__` (`python -m`: before 2026-11-28 they named it so)."""
+
+    def find_class(self, module: str, name: str) -> Any:
+        if module == "__main__" and name in ("Placement", "Item", "View"):
+            return globals()[name]
+        return super().find_class(module, name)
+
+
 def load(name: str, root: Path = SESSIONS) -> list[Placement]:
     """A session's records."""
-    return pickle.loads((root / name / "placements.pkl").read_bytes())  # nosec B301: our own session's file
+    with open(root / name / "placements.pkl", "rb") as fh:
+        return _Unpickler(fh).load()
 
 
 def record_session(args: argparse.Namespace) -> None:
@@ -768,5 +819,7 @@ def main(argv: list[str] | None = None) -> None:
     record_session(args)
 
 
-if __name__ == "__main__":
-    main()
+if __name__ == "__main__":  # (the module's own classes, not `__main__`'s, in what it pickles)
+    from lerobot.felix_jr.sim2real import probe_session
+
+    probe_session.main()

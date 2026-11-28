@@ -177,3 +177,15 @@ def test_synthetic_priors_miss_by_the_head_s_errors_one_draw_a_spot(page):
         assert np.allclose(err["axis_deg"], 0.0, atol=0.5)  # (the head's fits upright)
         misses.append(err["center"][0])
     assert 5 < np.median(misses) < 40  # (HeadErrors: 1.5 cm across each way, 0.75 up, some weak)
+
+
+def test_an_object_off_its_target_or_a_target_unseen_is_named():
+    on = np.eye(4)
+    on[:3, 3] = [-0.40, 0.03, 0.755]
+    assert (
+        ps.misplaced(np.array([-0.39, 0.04, 0.755]), on, "the board") is None
+    )  # (the head's fit: 1-3 cm off)
+    off = on.copy()
+    off[1, 3] = -0.055  # (probe1_cyl50's spot 2: the object on the board's edge)
+    assert "9 cm from the board" in ps.misplaced(np.array([-0.395, 0.034, 0.81]), off, "the board")
+    assert "does not see" in ps.misplaced(np.array([-0.39, 0.04, 0.755]), None, "the board")

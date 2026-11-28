@@ -31,7 +31,10 @@ def test_the_views_are_planned_and_run_through_the_taker():
     h.ws.add(jar, "assumed", parents=(h.ws.require_id(capture),))
     found = h.call("grasp_candidates", jar, capture, arms=("right",), where=ps.SIDE_GRASPS)
     assert found.candidates, found.rejected_by_reason()
-    best = found["A"]
+    best = ps.camera_above(model, found.candidates)
+    assert best is not None
+    camera = grasping.wrist_camera_position(model, "right", best.attack)
+    assert camera[2] > best.attack.root_from_pinch[2, 3] + ps.CAMERA_ABOVE_M
     stage = best.claw.root_from_attack.copy()
     stage[2, 3] += ps.STAGE_UP_M
     labels = [ps.view_label(k) for k in range(len(ps.VIEWS))]
