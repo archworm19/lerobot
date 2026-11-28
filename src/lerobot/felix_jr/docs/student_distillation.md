@@ -15,9 +15,13 @@ frame shows (its Gaussian's mean: the action executed next, before the explorati
 observation (`obs`; its columns by term in the summary's `actor_terms`: the student swaps `object_in_root`,
 `object_in_pinch` and `object_size` for its estimate; the teacher's own carry its observation noise, a mm or so), the
 episode (`episode`: runs of consecutive frames, `--every 1`, split at resets) and the teacher's action spread
-(`action_std`: the loss's weights). Next: (b) the student's training on it (the frozen probe, its estimate filtered
-across a run's frames, the teacher's actor as the start, the squared error weighted by 1/std^2), (c) the student in
-`probe_loop`'s closed loop.
+(`action_std`: the loss's weights). **Step (b), built (2026-11-28):** `student_train`: the frozen probe over every frame once (cached; a prior head from the
+head camera's simulated fit), its estimate optionally filtered over each run (`--filter mean`: the running mean in the
+base frame, reset when grasped), put in the actor's object columns (pinch and base frames, the size), the teacher's
+actor as the start (`load_teacher`: rebuilt from its checkpoint, the normalizer and the MLP: it gives the teacher's
+recorded actions to 2e-12), the squared error weighted by 1/std^2. Reported: the teacher with its own inputs (the
+floor), the teacher with the probe's estimate (the start), the student. Next: (c) the student in `probe_loop`'s closed
+loop.
 
 **Two students, in order (decided 2026-11-28):** first the teacher's own actor with its object columns (14 of its 42
 inputs: `object_in_root`, `object_in_pinch`, `object_size`) filled from the probe's estimate, started from the teacher's
