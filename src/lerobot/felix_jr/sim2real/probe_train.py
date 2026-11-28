@@ -350,18 +350,74 @@ def _gaussian(sigma: torch.Tensor, radius: int = 3) -> torch.Tensor:
     return k / k.sum(dim=1, keepdim=True)
 
 
+# the JPEG standard's quantization tables (luminance, chrominance; quality 50)
+_JPEG_Y = (
+    (16, 11, 10, 16, 24, 40, 51, 61),
+    (12, 12, 14, 19, 26, 58, 60, 55),
+    (14, 13, 16, 24, 40, 57, 69, 56),
+    (14, 17, 22, 29, 51, 87, 80, 62),
+    (18, 22, 37, 56, 68, 109, 103, 77),
+    (24, 35, 55, 64, 81, 104, 113, 92),
+    (49, 64, 78, 87, 103, 121, 120, 101),
+    (72, 92, 95, 98, 112, 100, 103, 99),
+)
+_JPEG_C = (
+    (17, 18, 24, 47, 99, 99, 99, 99),
+    (18, 21, 26, 66, 99, 99, 99, 99),
+    (24, 26, 56, 99, 99, 99, 99, 99),
+    (47, 66, 99, 99, 99, 99, 99, 99),
+    *((99,) * 8 for _ in range(4)),
+)
+
+
+def jpeg(x: torch.Tensor, quality: torch.Tensor) -> torch.Tensor:
+    """Frames (B, 3, H, W) in [0, 1] through JPEG on their device: 4:2:0 chroma, the 8 x 8 DCT quantized by the
+    standard tables scaled to each frame's `quality` (B,; the IJG scaling), and back. (torchvision's encoder takes CPU
+    tensors only on the pods' version: a step's batch through it took ~1 s.)
+    """
+    b, _, h, w = x.shape
+    dev = x.device
+    m = torch.tensor(
+        [[0.299, 0.587, 0.114], [-0.168736, -0.331264, 0.5], [0.5, -0.418688, -0.081312]], device=dev
+    )
+    ycc = (
+        torch.einsum("ij,bjhw->bihw", m, x * 255.0)
+        + torch.tensor([0.0, 128.0, 128.0], device=dev)[None, :, None, None]
+    )
+    chroma = nn.functional.avg_pool2d(ycc[:, 1:], 2, ceil_mode=True)
+    ycc = torch.cat([ycc[:, :1], nn.functional.interpolate(chroma, size=(h, w), mode="nearest")], dim=1)
+    ph, pw = (-h) % 8, (-w) % 8
+    ycc = nn.functional.pad(ycc, (0, pw, 0, ph), mode="replicate") - 128.0
+    k = torch.arange(8, device=dev, dtype=torch.float32)
+    dct = torch.cos((2 * k[None] + 1) * k[:, None] * torch.pi / 16) * torch.sqrt(
+        torch.tensor(2.0 / 8, device=dev)
+    )
+    dct[0] /= torch.sqrt(torch.tensor(2.0, device=dev))
+    hh, ww = (h + ph) // 8, (w + pw) // 8
+    blocks = ycc.reshape(b, 3, hh, 8, ww, 8).permute(0, 1, 2, 4, 3, 5)  # (B, 3, hh, ww, 8, 8)
+    coef = dct @ blocks @ dct.T
+    q = quality.float().clamp(1, 100)
+    scale = torch.where(q < 50, 5000.0 / q, 200.0 - 2 * q)  # (the IJG library's)
+    tables = torch.tensor([_JPEG_Y, _JPEG_C, _JPEG_C], device=dev, dtype=torch.float32)  # (3, 8, 8)
+    step = ((tables[None] * scale[:, None, None, None] + 50) / 100).floor().clamp(min=1)  # (B, 3, 8, 8)
+    step = step[:, :, None, None]
+    coef = torch.round(coef / step) * step
+    back = (dct.T @ coef @ dct).permute(0, 1, 2, 4, 3, 5).reshape(b, 3, hh * 8, ww * 8)[:, :, :h, :w] + 128.0
+    back = back - torch.tensor([0.0, 128.0, 128.0], device=dev)[None, :, None, None]
+    inv = torch.tensor([[1.0, 0.0, 1.402], [1.0, -0.344136, -0.714136], [1.0, 1.772, 0.0]], device=dev)
+    return (torch.einsum("ij,bjhw->bihw", inv, back) / 255.0).clamp(0, 1)
+
+
 def camera_augment(rgb: torch.Tensor, generator: torch.Generator | None = None) -> torch.Tensor:
     """uint8 frames (B, H, W, 3) through what the real wrist camera does to its frames, in its order, each drawn.
 
     The optics: a little radial distortion left over after the undistortion (k1 within +-0.02, half the frames),
     vignetting (the corners down to 0.65-1 of the centre), defocus (a Gaussian, sigma up to 2 px at 448 x 336: the real frames are soft) and now
     and then motion blur (a short line, 1-5 px, any direction, a fifth of the frames). The sensor: noise growing with
-    the light (shot) on a floor (read). The camera's MJPEG and the server's re-encoding: JPEG at quality 40-95 (four
-    fifths of the frames; `torchvision.io`, on the GPU there). Apply at the recorded size, before `resized` (the real
+    the light (shot) on a floor (read). The camera's MJPEG and the server's re-encoding: JPEG at quality 30-95 (ours a little lighter than OpenCV's at one quality; four
+    fifths of the frames; `jpeg`, on the frames' device). Apply at the recorded size, before `resized` (the real
     frames are compressed at 640 x 480 before they are undistorted and resized), then `augment` (the colours).
     """
-    import torchvision
-
     b, h, w, _ = rgb.shape
     dev = rgb.device
 
@@ -412,16 +468,12 @@ def camera_augment(rgb: torch.Tensor, generator: torch.Generator | None = None) 
     shot, read = u(0.0, 0.004)[:, None, None, None], u(0.0, 0.012)[:, None, None, None]
     noise = torch.randn(x.shape, device=dev, generator=generator)
     x = x + noise * torch.sqrt(shot * x.clamp(min=0) + read**2)
-    out = (x.clamp(0, 1) * 255).round().to(torch.uint8)
-    compressed = torch.nonzero(chance(0.8)).flatten().tolist()
-    if compressed:  # (one quality a batch: torchvision encodes a list at one quality)
-        quality = int(torch.randint(40, 96, (1,), generator=generator, device=dev).item())
-        frames = [out[i].cpu() if dev.type == "mps" else out[i] for i in compressed]
-        decoded = torchvision.io.decode_jpeg(
-            torchvision.io.encode_jpeg(frames, quality=quality), device="cpu" if dev.type == "mps" else dev
-        )
-        for i, d in zip(compressed, decoded, strict=True):
-            out[i] = d.to(dev)
+    x = x.clamp(0, 1)
+    compressed = chance(0.8)
+    if compressed.any():  # (the camera's MJPEG and the server's JPEG: each frame its own quality)
+        quality = 30 + 65 * torch.rand(int(compressed.sum()), device=dev, generator=generator)
+        x[compressed] = jpeg(x[compressed], quality)
+    out = (x * 255).round().to(torch.uint8)
     return out.permute(0, 2, 3, 1).contiguous()
 
 
