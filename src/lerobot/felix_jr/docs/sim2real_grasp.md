@@ -790,6 +790,32 @@ a spot) for the real gain curve; the running mean over a spot's frames against t
 remove); without a head, the head's fit against the truth (the real prior: what `HeadErrors` should be) and the
 truth's spread across a spot's frames (the arm and the mount). A sheet a spot: the estimate red, the truth blue.
 
+**First results: `probe2_cyl50` (2026-11-28; a 50 x 115 mm cylinder on the ChArUco board, 2 spots, 29 frames;
+the r2 heads).** (`probe1_cyl50` taught the session three fixes first: an upside-down grasp put the wrist camera at
+the table's height, no board in view; the object stood on the board's edge, 9 cm from its middle; the records were
+pickled as `__main__`'s.)
+
+- **The truth holds:** a spot's truth through each frame's joints within 1.4 mm (median; 1.8 max); the head's view of
+  the board within 1 mm of the wrists'. The wrist mount's 4.8 px drift (`joint_collect --check`, the same day) does
+  not show at this level.
+- **The head's fit is good when the table is right.** Its 33 mm error was the session taking the calibration's floor
+  (77.8 cm) over the head's table (75.7, which the board confirmed): the fit marked from 2 cm too high took only the
+  object's top 6 cm (height -55 to -59 mm, center +30 mm up). With its top kept and its bottom on the true table:
+  **7 mm** off. The session now takes the head's table.
+- **The wrist refinement is biased in depth, and worse with distance:** its error along the gripper's axis (the pinch
+  z), estimate minus truth, the head's prior corrected as above: **-15 mm at 6-9 cm, -21 at 9-13, -62 beyond 13**
+  (closer than the object; across the jaws and up within a few mm; the radius within 1-2 mm, the height 131-133 against
+  115). Given the truth itself as its prior it moves off it as far (17 / 24 / 65 mm): the bias is the image's, not
+  the prior's. So on real frames it makes a 7 mm prior worse; with the synthetic priors (`HeadErrors`) its errors sit
+  at ~22-37 mm whatever the prior's (better than the prior only past ~30 mm). In simulation: 3.7 mm across the jaws, 9.6
+  along. The running mean inherits the bias (a common error does not average out): 47 mm.
+- **What the person saw** (the live view): poor far, closer to the head's fit near (it moves the prior 14 mm near,
+  59 far), the running mean always poor.
+- **Not yet separated:** the checkerboard under and around the object (never in simulation) against the sim-to-real
+  gap in general. Next: spots on the target sheet (plain around the object), and the simulator rendered at a real
+  frame's joints with the object at its truth (the same view twice: if the head is right on the render and wrong on
+  the frame, the gap is the look).
+
 **The calibration's ChArUco board as the target** (`--target charuco`, added 2026-11-28): the object stands centered
 on its middle square (9 x 7 squares of 25 mm: the board's middle is that square's center); the corners it hides are
 not found, each named by the markers beside it, and one its edge pulls off is dropped before the pose is solved again

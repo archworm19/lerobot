@@ -578,8 +578,6 @@ def record_session(args: argparse.Namespace) -> None:
     """The session on the robot (the module docstring)."""
     from lerobot.felix_jr.harness import api, placement
 
-    from .robot_session import check_table
-
     label, d, height = args.object
     item = Item(label, float(d) / 1000, float(height) / 1000)
     folder = SESSIONS / args.name
@@ -614,7 +612,13 @@ def record_session(args: argparse.Namespace) -> None:
     if state.is_file():
         h.restore(pickle.loads(state.read_bytes()))  # nosec B301: this session's own state
     table = h.call("table_height", h.call("capture"))
-    table_z = check_table(table.h, h.model.floor_z)
+    # (the head's measure, not the calibration's floor: probe2_cyl50's board, seen by the head and the wrist, stood at
+    # the head's 75.6 cm against the calibration's 77.8, and the floor's 2 cm cut the head's fit to the object's top half)
+    table_z = table.h
+    if h.model.floor_z is not None:
+        print(
+            f"the table: the head's {100 * table_z:.1f} cm (the calibration's floor {100 * h.model.floor_z:.1f})"
+        )
     spots = (
         [(float(x), float(y)) for x, y in args.spot]
         if args.spot
