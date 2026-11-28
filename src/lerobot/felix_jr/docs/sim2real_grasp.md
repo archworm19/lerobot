@@ -761,8 +761,8 @@ estimates in the root frame (farthest from their mean) and the step between cons
 ### The probe on the robot: ground truth from a target sheet (`sim2real/probe_session.py`, built 2026-11-27)
 
 What the real frames so far could not say: how far the estimates are from the truth, not only how stable. A
-session on the robot with the object standing on a printed **target sheet** (`sim2real/target_sheet.py`: A4
-landscape, 14 ArUco markers around the border, the object's footprint as four short ticks in the middle): every wrist
+session on the robot with the object standing on a printed **target sheet** (`sim2real/target_sheet.py`: US
+Letter landscape, the markers inside what Letter and A4 share, 14 ArUco markers around the border, the object's footprint as four short ticks in the middle): every wrist
 frame that sees two markers or more gives the sheet's pose in that camera's own frame, so the object's, with no
 arm model or head calibration in between (the truth's error: the placement on the ticks ~1 mm, the print's scale, which
 is checked, and the corners: on synthetic renders the pose within 1 mm at 15-30 cm). The truth goes to the pinch frame
@@ -831,7 +831,7 @@ hides its middle), and reads two ways when symmetric.
 
 **The run book:**
 
-1. Print the sheets at 100 % (`target_sheet --diameter-mm D --label L --out ...`; pyri 45 mm and feno 53 mm are in
+1. Print the sheets at 100 % (`target_sheet --diameter-mm D --label L --out ...`; cyl50's (50 mm) is in
    `sim2real/scratch/sheets/`); measure the 100 mm bar: `--sheet-scale` is its length / 100. Measure each object's
    diameter and height with calipers.
 2. `calibration.joint_collect --check` on the right arm (the wrist mounts drift ~2 deg between sessions:

@@ -50,7 +50,9 @@ def test_the_layout_keeps_the_middle_clear_and_the_markers_on_the_page():
     assert len(centers) == 14 and len(np.unique(centers, axis=0)) == 14
     assert np.min(np.linalg.norm(centers, axis=1)) > 60  # (the object, up to 60 mm across, well inside)
     corners = 1000 * ts.marker_corners_m()[..., :2]
-    assert np.all(np.abs(corners) <= np.array(ts.PAGE_MM) / 2 - 5)
+    assert np.all(
+        np.abs(corners) <= np.array(ts.LAYOUT_MM) / 2 - 8
+    )  # (on A4 and Letter alike, past the margins)
 
 
 @pytest.mark.parametrize(

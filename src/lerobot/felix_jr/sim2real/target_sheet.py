@@ -1,6 +1,6 @@
 """The probe session's target sheet: where an upright object stands, known to a millimeter in every wrist frame.
 
-`docs/sim2real_grasp.md`, "The probe on the robot". An A4 sheet, landscape: ArUco markers around its border (14, 30 mm,
+`docs/sim2real_grasp.md`, "The probe on the robot". A Letter sheet, landscape (A4 prints it whole too): ArUco markers around its border (14, 30 mm,
 `DICT_5X5_100`: not the calibration board's dictionary), and in the middle the object's footprint, marked by four short
 ticks just outside its circle (the object covers the center; the ticks barely show). A wrist or head frame that
 sees two markers or more gives the sheet's pose (`detect`: `camera_from_sheet`), so the object's pose in that camera's
@@ -24,9 +24,14 @@ from typing import Any
 import cv2
 import numpy as np
 
-PAGE_MM = (297.0, 210.0)  # A4, landscape
+# the page: US Letter, landscape; the markers inside what Letter and A4 share (279.4 x 210 mm), so either paper prints
+# it whole at 100 % (an A4 page, 297 mm wide, cut its outer markers on a Letter printer: 2026-11-28)
+PAGE_MM = (279.4, 215.9)
+LAYOUT_MM = (279.4, 210.0)
 MARKER_MM = 30.0
-INSET_MM = 22.0  # a marker's center this far from the page's edges
+INSET_MM = (
+    24.0  # a marker's center this far from the layout's edges (its edge 9 mm in: the printers' margins)
+)
 DICTIONARY = "DICT_5X5_100"
 MIN_MARKERS = 2  # one marker's four corners give a poor pose
 BORDER_PX = 3  # a marker with a corner this near the frame's edge is left out (cut by it)
@@ -37,7 +42,7 @@ DPI = 300
 
 def marker_centers_mm() -> np.ndarray:
     """(14, 2): the markers' centers in the sheet's frame (mm): five along the top and the bottom, two up each side."""
-    half_x, half_y = PAGE_MM[0] / 2 - INSET_MM, PAGE_MM[1] / 2 - INSET_MM
+    half_x, half_y = LAYOUT_MM[0] / 2 - INSET_MM, LAYOUT_MM[1] / 2 - INSET_MM
     xs = np.linspace(-half_x, half_x, 5)
     rows = [(x, y) for y in (half_y, -half_y) for x in xs]
     sides = [(x, y) for x in (-half_x, half_x) for y in (-half_y / 3, half_y / 3)]
@@ -82,7 +87,7 @@ def render(diameter_mm: float, label: str = "", dpi: int = DPI) -> np.ndarray:
         a, b = (r + TICK_MM[0]) * d, (r + TICK_MM[1]) * d
         cv2.line(page, px(*a), px(*b), 0, thick)
     # the 100 mm bar (to check the print's scale) and the words, between the bottom markers' row and the footprint
-    y_bar = -PAGE_MM[1] / 2 + INSET_MM + MARKER_MM / 2 + 12
+    y_bar = -LAYOUT_MM[1] / 2 + INSET_MM + MARKER_MM / 2 + 12
     cv2.line(page, px(-50, y_bar), px(50, y_bar), 0, thick)
     for x in (-50, 50):
         cv2.line(page, px(x, y_bar - 2), px(x, y_bar + 2), 0, thick)
