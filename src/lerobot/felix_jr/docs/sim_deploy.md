@@ -107,6 +107,12 @@ the code; a bucket pays from ~1 GB or many pods reading the same data. **Outputs
    (`--detach`: a run outlives the ssh session; its output in the run's `output.log`, the exit code in `exit_code`);
    `python -m lerobot.felix_jr.cloud.run fetch --host ... --port ... <run id>` brings the run home (tensorboard's logs,
    the checkpoints, `eval.json`: held at the end and ever, by start pool). `--attach` streams it instead.
+   **TensorBoard while it runs:** the image's Python (`/opt/venv`, not on the shell's path) has it; started on the pod
+   bound to its localhost (nothing public), tunnelled home:
+   `ssh -i <key> -p <port> root@<ip> 'nohup /opt/venv/bin/python -m tensorboard.main --logdir /workspace/runs/<run id>
+   --host 127.0.0.1 --port 6006 > /workspace/tensorboard.log 2>&1 < /dev/null & disown'`, then
+   `ssh -N -L 6006:127.0.0.1:6006 -i <key> -p <port> root@<ip>` and http://localhost:6006 (the trainer's rewards each
+   iteration; the watcher's held-out evaluations, `held_out/...`, each saved checkpoint).
 4. **Stop the pod** when done (RunPod's console or `runpodctl pod stop <id>`): it bills until stopped, its disk until
    deleted. **`POD_TTL`** (the template's env, e.g. `4h`; `30m`, `1d`, plain seconds) makes it stop itself that long
    after it starts (`docker/felix_sim_start.sh`: `runpodctl pod stop` with the pod-scoped `$RUNPOD_API_KEY` RunPod
