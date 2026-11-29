@@ -47,6 +47,18 @@ and loses more holds. Cloned from the teacher's states only, it meets states of 
 distribution shift D2 is for. Not yet checked: seeds; more data (one round); the loop's running mean over every step
 against the training's over every third frame.
 
+**D2, built (2026-11-29):** `student_dagger`: from a D1 student (or the teacher's weights), each iteration every
+training world plays an episode's length (1024 worlds), the student given the probe's running mean
+(`probe_loop.Inputs("probe_mean")`), the teacher labelling every step from its own observation; who drives is drawn
+per episode (the teacher with probability beta, falling linearly to 0: default 0.5 over 4 iterations), the action
+with `probe_data`'s exploration noise. Every (input, label) kept (42 + 6 numbers a step: 20 iterations ~7M steps,
+~1.4 GB on the GPU), the student trained 2 passes over all of it after each iteration (AdamW, 1e-4, the 1/std^2
+weights from the checkpoint's `std_param`). Every 2 iterations the student alone on the held-out pool
+(`probe_loop.run`); `student.pt` (`probe_loop --student` reads it), `best.pt`, `metrics.json` (per iteration: beta,
+the student's share of steps, the loss on the new states before training on them, held at the end by pool, why holds
+broke). First runs: from D1's student, beta 0.5 over 4 iterations against beta 0 throughout (~1 h a pod,
+`cloud/scratch/scripts/dagger_run.sh`).
+
 **Two students, in order (decided 2026-11-28):** first the teacher's own actor with its object columns (14 of its 42
 inputs: `object_in_root`, `object_in_pinch`, `object_size`) filled from the probe's estimate, started from the teacher's
 weights: cheap, interpretable (perception and action apart), the machinery's check. Then, the one expected to be better
