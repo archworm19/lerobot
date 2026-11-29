@@ -20,7 +20,8 @@ according to the condition; everything else (physics, rewards, the success check
 - `probe_mean`: the running mean of the probe's estimates in the root frame while the object stands (restarted at the
   episode's start and while it is held: `student_train`'s filter);
 - `student`: `student_train`'s student (`--student`) drives, given the probe's estimate as it was trained (filtered or
-  not), its probe the student's own unless `--heads`/`--head` say otherwise.
+  not), its probe the student's own unless `--heads`/`--head` say otherwise; or `image_student`'s (its `kind`
+  "image"), which reads the wrist frame itself, the actor's own columns and the head camera's simulated fit (below).
 
 A prior head (`refine_heads`) starts from the head camera's fit, simulated: the truth plus `head_prior.HeadErrors`,
 drawn at each episode's reset and kept in the root frame (held, it moves with the jaws). The frames are resized to the head's size (`--size`: what
@@ -157,6 +158,7 @@ class Inputs:
             self.rho = torch.tensor(matched["rho"], device=dev)
             self.noise = self.sigma * torch.randn(n, 8, device=dev)
         self.last: dict[str, torch.Tensor] | None = None  # the probe's raw estimate this step
+        self.prior_now: torch.Tensor | None = None  # (`prior_only`: this step's prior, the image student's)
         # a prior head's prior: the head camera's fit, drawn at each episode's reset (the truth plus `HeadErrors`, as
         # in training), kept in the root frame (N, 8: centre, axis, radius, height)
         self.prior_root = torch.zeros(n, 8, device=dev)
@@ -194,6 +196,9 @@ class Inputs:
                 "object_in_pinch": torch.cat([center, axis], dim=1),
                 "object_size": size,
             }
+        if c == "prior_only":  # (the image student reads the frame itself: only the head's fit kept for it)
+            self.prior_now = self._prior(fresh, pos, quat)
+            return None
         assert self.probe is not None
         rgb = env.scene.sensors[SENSOR].data.rgb
         if getattr(self.probe, "uses_prior", False):
@@ -579,6 +584,25 @@ def _student_policy(student: Any) -> Any:
     return act
 
 
+def _image_student_policy(student: Any, info: dict[str, Any], env: Any, inputs: Inputs, dino: Any) -> Any:
+    """The image student as the loop's policy: the wrist frame, the actor's own columns and the head's fit."""
+    from .image_student import patches_of
+
+    cols = torch.as_tensor(info["columns"], device=env.device)
+    size, blocks = tuple(info["size"]), tuple(info["blocks"])
+
+    def act(obs: Any) -> torch.Tensor:
+        assert inputs.prior_now is not None
+        with torch.no_grad():
+            rgb = resized(env.scene.sensors[SENSOR].data.rgb, size)
+            action, _ = student(
+                patches_of(dino, rgb, blocks), obs["actor"].float()[:, cols], inputs.prior_now
+            )
+            return action
+
+    return act
+
+
 def main(argv: list[str] | None = None) -> None:
     """The command line (the module docstring)."""
     from mjlab.rl import MjlabOnPolicyRunner
@@ -630,17 +654,26 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--film-conditions", nargs="+", default=["truth", "probe"])
     args = parser.parse_args(argv)
-    student = student_info = None
+    student: Any = None
+    student_info: dict[str, Any] | None = None
+    image = False
     if args.student is not None:
-        from .student_train import load_student
+        image = torch.load(args.student, map_location="cpu", weights_only=False).get("kind") == "image"
+        if image:
+            from .image_student import load_image_student
 
-        student, student_info = load_student(args.student, args.device)
-        args.heads = args.heads or Path(student_info["heads"])
-        args.head = args.head or student_info["head"]
+            student, student_info = load_image_student(args.student, args.device)
+        else:
+            from .student_train import load_student
+
+            student, student_info = load_student(args.student, args.device)
+            args.heads = args.heads or Path(student_info["heads"])
+            args.head = args.head or student_info["head"]
     if "student" in args.conditions and student is None:
         parser.error("the student condition needs --student")
-    if args.heads is None:
-        parser.error("--heads (or --student)")
+    probe_conditions = [c for c in args.conditions if c.startswith("probe") or (c == "student" and not image)]
+    if args.heads is None and (probe_conditions or "matched_noise" in args.conditions or args.matched_sets):
+        parser.error("--heads (or a cylinder-slot --student)")
     args.head = args.head or "attention"
     settings = json.loads((args.train_dir / "settings.json").read_text())
     env, wrapped = make_video_env(
@@ -659,10 +692,15 @@ def main(argv: list[str] | None = None) -> None:
         if args.matched_from
         else None
     )
-    needs_probe = any(c.startswith("probe") or c == "student" for c in args.conditions) or (
+    needs_probe = bool(probe_conditions) or (
         given is None and ("matched_noise" in args.conditions or args.matched_sets)
     )
     probe = Probe(args.heads, args.device, args.hub, args.head) if needs_probe else None
+    dino = None
+    if image and "student" in args.conditions:
+        from .probe_train import dinov2_small
+
+        dino = probe.dino if probe is not None else dinov2_small(args.device, args.hub)
     noise_m = float(settings.get("object_noise_m", 0.001))
     # (`matched_noise` takes the probe's error statistics from the `probe` condition: that runs first)
     order = sorted(args.conditions, key=lambda c: (c == "matched_noise", CONDITIONS.index(c)))
@@ -680,13 +718,21 @@ def main(argv: list[str] | None = None) -> None:
         started = time.perf_counter()
         kind, cols = ("matched_noise", sets[c]) if c in sets else (c, tuple(COLUMNS))
         drive = policy
-        if kind == "student":  # (the student's own inputs: the probe's estimate, filtered as it was trained)
+        if kind == "student" and image:  # (the frame itself, the actor's own columns, the head's fit)
+            kind = "prior_only"
+        elif (
+            kind == "student"
+        ):  # (the student's own inputs: the probe's estimate, filtered as it was trained)
             assert student is not None and student_info is not None
             kind = "probe_mean" if student_info.get("filter") == "mean" else "probe"
             drive = _student_policy(student)
         matched = None
         if kind == "matched_noise":
             matched = given or results.get("probe", {}).get("probe_error", {}).get("matched")
+        inputs = Inputs(kind, env, probe, noise_m, matched, cols)
+        if kind == "prior_only":
+            assert student_info is not None
+            drive = _image_student_policy(student, student_info, env, inputs, dino)
         film = (
             Film(env, args.film, args.out / f"film_{c}.mp4", c)
             if args.film and c in args.film_conditions
@@ -697,7 +743,7 @@ def main(argv: list[str] | None = None) -> None:
                 env,
                 wrapped,
                 drive,
-                Inputs(kind, env, probe, noise_m, matched, cols),
+                inputs,
                 args.seed,
                 args.steps,
                 film,
