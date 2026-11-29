@@ -122,6 +122,26 @@ three-round recording; ~3.7 minutes an iteration):
 - Its loss on its own states (~3) still twice the slot student's at the end (1.6): continued 10 more iterations
   (`20261129_144535`, from its student: the ring and the optimizer start afresh).
 
+**Ten more iterations (run `20261129_144535`, from the iteration-10 student; the ring and the optimizer afresh):**
+
+| iteration (continued) | 0 | 2 | 4 | 6 | 8 | 10 |
+| --- | --- | --- | --- | --- | --- | --- |
+| held at the end | 75.2 | 74.9 | 80.8 | 79.2 | 84.3 | **84.9** |
+| held then lost | 16.2 | 18.9 | 15.1 | 14.6 | 11.4 | 10.9 |
+| never held | 8.6 | 6.2 | 4.1 | 6.3 | 4.3 | 4.2 |
+| its loss on the new states | | 3.74 | 3.45 | 2.86 | 3.04 | 2.37 |
+
+- **The image student at 84.9 %** after 20 DAgger iterations (~75 minutes), the slot student 87.1 % (it reads the
+  probe), the teacher with the truth 91.5-92.5 %: no privileged input, no probe. By start pool: attack 81.7, at object
+  87.9, in jaws 82.2, lifted 87.6. Its broken holds (10.9 % of episodes): a finger off 62 %, tipped 40 % (the slot
+  student's tipping, fixed for it too).
+- Still rising (its loss on its own states 2.4, the slot student's 1.6): more iterations, more worlds an iteration, a
+  bigger ring are each cheap.
+- Its frozen DINOv2-S reads simulated frames: on the robot what counts is the real frames' look (the probe's measured
+  gap: `sim2real_grasp.md`), now for a policy rather than an estimate.
+- Films: `probe_loop --student <image student.pt> --film 16` (the wrist frame with the true axis green and its
+  auxiliary cylinder red: what it sees, not what it acts on).
+
 **Two students, in order (decided 2026-11-28):** first the teacher's own actor with its object columns (14 of its 42
 inputs: `object_in_root`, `object_in_pinch`, `object_size`) filled from the probe's estimate, started from the teacher's
 weights: cheap, interpretable (perception and action apart), the machinery's check. Then, the one expected to be better
