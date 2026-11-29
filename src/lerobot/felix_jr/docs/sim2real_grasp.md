@@ -1057,6 +1057,25 @@ reads the object, not to tune the fit).
    74 / 56 (twins 4-5 mm, 94-97 %, alike). **They help, both seeds** (+7-12 points, -1-6 mm): on. The augmented seed 0
    is the best head so far (v224's on the sheet, better on the board), though the seeds' spread is as large as the
    gain. Not yet without the holders: the shadows (two seeds).
+
+   **The gain on real frames, priors at set errors (2026-11-29, the dev sessions, `iter3_separate`):** each frame's
+   prior the truth moved a set distance in a random direction (4 directions; the size exact), and the head camera's own
+   fit (`head_fit_priors`). The median centre error (mm), sheet / board:
+
+   | prior | v224 | plain s0 | aug s0 | aug s1 |
+   | --- | --- | --- | --- | --- |
+   | the truth (0 mm) | 9 / 15 | 12 / 18 | **9 / 11** | 14 / 19 |
+   | 10 mm off | 10 / 14 | 13 / 17 | 10 / 12 | 15 / 19 |
+   | 20 mm off | 12 / 17 | 14 / 19 | 13 / 14 | 16 / 21 |
+   | the head's fit (16 / 33 mm) | 23 / 40 | 29 / 49 | 23 / 45 | 29 / 50 |
+
+   - **A floor, along the depth:** from a perfect prior every head moves the centre 6-18 mm toward the camera (the
+     pinch z; the twins' 4-5 mm). The heads do not leave a good prior alone; better than the prior only beyond ~10 mm
+     (sheet) to ~15 mm (board).
+   - **With the head's own fit they make it worse** (84-100 % of frames): its error is the bottom (the centre 15-32 mm
+     high, the height 30-59 mm short; across the table 1-6 mm), outside training's `HeadErrors` (the height 15 mm a
+     std), and the heads add their depth bias on top. The fit's bottom on the table (held off above) gives 4-7 mm.
+   - aug s0 best throughout; aug s1 the worst: the seeds' spread again as large as any change.
 2. **The student: D0 and D1** (`student_distillation.md`): the online loop (environment, renders, DINO, the probe, the
    student, the teacher's labels) and the behavior-cloning baseline, in simulation. Not waiting on the look: the
    student reads the probe's estimate (filtered across frames) and proprioception, so every improvement to the probe
