@@ -91,6 +91,16 @@ action weighted by 1/std^2, as the slot student), from scratch. `probe_loop --st
 `prior_only` inputs: the head's fit kept, the observation left as it is). Not yet: memory (D3), DAgger for it (a
 rolling buffer of frames: its inputs ~150 kB a step), the deformable sampling as its first layer.
 
+**The image student's first result (run `20261129_121437`, 2026-11-29):** cloned on one round (120,832 frames,
+`multi2_train`, `--every 3`, 30,208 held out), 15 epochs (~37 s each on an RTX 4090), `--camera-augment --augment`,
+the auxiliary weight 0.5. Offline the best student yet: its held-out weighted action error 0.274 (the slot student's
+D1 0.386), still falling (train 0.195); its auxiliary cylinder 6.3 mm (the centre, frames in view). In the loop
+(`multi2_test`, 1024 worlds): **34.3 % held at the end** (held at some point 69.5 %; held then lost 35.3 %, never
+held 30.5 %), the teacher with the truth 92.5 % the same run. By start pool: attack 16.3, at object 47.0, in jaws 36.7,
+lifted 36.4. Its broken holds tip (71 %), as the slot student's before DAgger. Read: distribution shift, stronger than
+the slot student's (better offline, worse in the loop), and the far starts the worst (the object small; no memory
+where the slot student had the running mean). Next: more rounds (data's effect), then DAgger for it.
+
 **Two students, in order (decided 2026-11-28):** first the teacher's own actor with its object columns (14 of its 42
 inputs: `object_in_root`, `object_in_pinch`, `object_size`) filled from the probe's estimate, started from the teacher's
 weights: cheap, interpretable (perception and action apart), the machinery's check. Then, the one expected to be better
