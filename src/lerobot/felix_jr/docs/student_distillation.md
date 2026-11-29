@@ -26,6 +26,27 @@ conditions; the probe a prior head now too (the head camera's fit simulated at e
 `HeadErrors`, kept in the root frame), the frames resized to the head's size. The comparison: the teacher with the
 truth, the teacher with the probe's filtered estimate (`probe_mean`), the student with the same.
 
+**D1's first result (runs `20261129_110047`, `20261129_111232`, 2026-11-29):** the teacher `20261125_154528`
+(`model_600`), one round of its rollouts on `multi2_train` (120,832 frames, `--every 3`; 30,208 held out on
+`multi2_test`), the probe v224 (`iter3_separate`, a prior head), `--filter mean`, 30 epochs (seconds). The first run
+had a bug: the prior head's prior (the head camera's fit) followed the object in training (`head_prior.priors`: the
+truth plus the episode's error, each frame) but stayed on the table in the loop, so lifted the probe was pulled back
+down (the teacher with the probe 6.5 % held at the end, held at some point 88 %). Now in both the fit moves with the
+jaws once grasped (`student_train.carried_priors`, `probe_loop.Inputs._prior`). With it, the closed loop on
+`multi2_test` (1024 worlds, an episode each):
+
+| condition | held at the end | held at some point |
+| --- | --- | --- |
+| the teacher, the truth | 90.7 % | 98.2 % |
+| the teacher, the probe's running mean | 62.4 % | 87.4 % |
+| the student, the same | 52.0 % | 91.9 % |
+
+Offline the student is far closer to the teacher's actions (held-out weighted error 6.48 for the teacher given the
+probe's estimate, 0.39 for the student), yet in the loop it holds less: it grasps more often (91.9 % against 87.4 %)
+and loses more holds. Cloned from the teacher's states only, it meets states of its own it never saw: the
+distribution shift D2 is for. Not yet checked: seeds; more data (one round); the loop's running mean over every step
+against the training's over every third frame.
+
 **Two students, in order (decided 2026-11-28):** first the teacher's own actor with its object columns (14 of its 42
 inputs: `object_in_root`, `object_in_pinch`, `object_size`) filled from the probe's estimate, started from the teacher's
 weights: cheap, interpretable (perception and action apart), the machinery's check. Then, the one expected to be better
