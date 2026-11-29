@@ -142,6 +142,16 @@ three-round recording; ~3.7 minutes an iteration):
 - Films: `probe_loop --student <image student.pt> --film 16` (the wrist frame with the true axis green and its
   auxiliary cylinder red: what it sees, not what it acts on).
 
+**The image students on the real sessions (2026-11-29): not a fair test.** On the dev sessions (probe3_cyl50_sheet,
+probe2_cyl50) and their twins (`probe_twin`, now with each twin's actor observation, the robot still), the auxiliary
+cylinder is 58-92 mm off on the twins as on the real frames (the depth 6-8 cm short), where on its own rollouts it is
+4-6 mm (checked on frames recorded here: 4.3 mm cloned, 5.8 after DAgger). The sessions' views are 8-17 cm from the
+object (median 10 cm: chosen for the probe, whose view-pose data matched them); the student's training frames are the
+teacher's rollouts, 1-10 cm (median 2.3, 90 % under 5.5; the attack starts 4-10 cm, closing in). Real frames moved its
+action 5-8x more than the twins' looks did (DAgger 20: 1.3-1.8 against 0.24-0.27, weighted), but out of its range.
+Needed: a real session at the policy's distances (from the attack pose in, 1-10 cm), the same two measures (the
+auxiliary cylinder against the truth, real and twin; the action real against twin).
+
 **Two students, in order (decided 2026-11-28):** first the teacher's own actor with its object columns (14 of its 42
 inputs: `object_in_root`, `object_in_pinch`, `object_size`) filled from the probe's estimate, started from the teacher's
 weights: cheap, interpretable (perception and action apart), the machinery's check. Then, the one expected to be better
