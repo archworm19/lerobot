@@ -205,3 +205,25 @@ def test_a_cylinder_is_drawn_where_it_projects():
     behind = np.zeros_like(image)
     ps.draw_cylinder(behind, cylinder * [1, 1, -1, 1, 1, 1, 1, 1], K, np.eye(4), (0, 255, 0))
     assert behind.max() == 0  # (nothing for a cylinder behind the camera)
+
+
+def test_prior_use_tells_reading_the_image_from_passing_the_prior_and_overshooting():
+    rng = np.random.default_rng(0)
+    truth = np.tile([0.0, -0.04, 0.10, 0.0, 1.0, 0.0, 0.025, 0.115], (20, 1))
+    priors = [
+        truth
+        + np.concatenate([rng.normal(0, 0.015, (20, 3)), np.zeros((20, 3)), rng.normal(0, 0.005, (20, 2))], 1)
+        for _ in range(6)
+    ]
+    exact = ps.prior_use(truth, priors, [truth.copy() for _ in priors])
+    assert exact["center_z"]["slope"] == pytest.approx(1.0) and exact["center_z"]["right_way"] == 1.0
+    assert exact["center_x"]["spread_ratio"] < 1e-9 and exact["center_closer"] == 1.0
+    passed = ps.prior_use(truth, priors, [p.copy() for p in priors])
+    assert passed["center_z"]["slope"] == pytest.approx(0.0) and passed["center_z"][
+        "spread_ratio"
+    ] == pytest.approx(1.0)
+    over = ps.prior_use(
+        truth, priors, [p + 2 * (truth - p) for p in priors]
+    )  # (twice the way: past the truth)
+    assert over["center_z"]["slope"] == pytest.approx(2.0) and over["center_z"]["right_way"] == 1.0
+    assert over["center_z"]["smaller"] < 0.05  # (the right way, and as far off on the other side: ties aside)

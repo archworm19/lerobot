@@ -1026,7 +1026,16 @@ reads the object, not to tune the fit).
    **Worse than v224 on real frames, all three; not the holders in simulation** (v224 and A both 3-4 mm on twins drawn
    with the holders as without). Left to tell apart: the views' making (the CPU pool's arm arriving and settling against
    `ViewNoise`'s arm placed), the data's size (49k against 92k), and **the run's own variance** on real frames (A, B and
-   C spread 15-26 mm with the same numbers in simulation: v224 may be a good draw). Next on a pod, all 224: v224's recipe
+   C spread 15-26 mm with the same numbers in simulation: v224 may be a good draw). **The prior's use** (each real
+   frame given 8 priors, the truth plus `HeadErrors`; `scratch/prior_use.py`, now `probe_session --evaluate`'s
+   `prior_use`): the share where the 3D centre ends closer than the prior, real / twin, sheet and board: v224 82 / 95
+   % and 69 / 93; A 66 / 95, 41 / 92; B 53 / 94, 41 / 92; C 71 / 93, 46 / 91. In simulation the four alike; on real
+   frames all four read the image the same way across the table (slopes ~0.95, spread ratios ~0.1) and lean on the
+   prior alike up and for the height; **they differ in the depth alone**: the right way as often, but past the truth
+   more (the forward correction leaving a smaller error: v224 61 / 54 %, A 38 / 25, B 29 / 28, C 51 / 34). A depth's
+   scale or bias that changes between runs and recipes: the seed's run tells which. The depth's line (the pinch z: the
+   right way, smaller, the slope) is printed by `--evaluate` now (v224 on the sheet: 100 % the right way, 65 % smaller;
+   A 99 %, 51 %). Next on a pod, all 224: v224's recipe
    again with another seed (the variance first: it decides how to read the rest), v224's recipe with the holders,
    `ViewNoise` without them on 92k frames, `ViewNoise` with them on 92k. The augmentations did not help (B against A),
    the shadows a little (C, the sheet). v224 stays the probe; the test sessions untouched.

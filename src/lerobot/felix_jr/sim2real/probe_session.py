@@ -41,6 +41,10 @@ are counted and left out. Per head:
   fit as the prior, and with `--priors` synthetic ones a spot (`head_prior.HeadErrors` around the truth, one draw a
   spot for all its frames, as in training);
 - **the gain curve** (`head_prior.gain_curve`): the estimate's error against its prior's, the synthetic priors;
+- **the prior's use** (`prior_use`, the synthetic priors): per parameter, does the head correct the prior's error
+  (the slope, the share the right way, the share left smaller) or pass it (the spread ratio); the depth's (the pinch z)
+  printed: where the heads differ on real frames (2026-11-28: they all read the image across the table alike and
+  differ in how far past the truth they push the depth);
 - **across a spot's frames** (the running mean of the per-frame estimates, in the root frame through each frame's
   joints): its error (the bias averaging cannot remove) and the frames' spread about it.
 
@@ -822,6 +826,63 @@ def synthetic_priors(
     return out
 
 
+def truth_cylinders(frames: Sequence[Frame], records: Sequence[Placement]) -> np.ndarray:
+    """Each frame's true cylinder (N, 8: centre, axis, radius, height; its pinch frame)."""
+    return np.array(
+        [
+            np.concatenate(
+                [
+                    f.truth.center_pinch,
+                    f.truth.axis_pinch,
+                    [records[f.spot].item.diameter / 2, records[f.spot].item.height],
+                ]
+            )
+            for f in frames
+        ]
+    )
+
+
+# the parameters `prior_use` reads, by their columns in a cylinder (8: centre, axis, radius, height; pinch frame)
+PRIOR_USE_COLUMNS = {"center_x": 0, "center_y": 1, "center_z": 2, "radius": 6, "height": 7}
+PRIOR_USE_MIN_M = 0.005  # a correction's direction counted where the prior is this far off on the parameter
+
+
+def prior_use(
+    truth: np.ndarray, priors: Sequence[np.ndarray], estimates: Sequence[np.ndarray]
+) -> dict[str, Any]:
+    """Does the head read the image or pass its prior through (each frame given several priors about the truth)?
+
+    Per parameter (`PRIOR_USE_COLUMNS`; the pinch frame: x across the jaws, z along the gripper, the depth): `slope`,
+    the correction made against the one needed (1: corrected fully, 0: the prior passed, above 1 past the truth, below
+    0 the wrong way; least squares through zero); `right_way`, the share of corrections toward the truth (where the
+    prior is `PRIOR_USE_MIN_M` off or more); `smaller`, the share leaving a smaller error than the prior's (a right-way
+    correction can overshoot); `spread_ratio` (the centre's), how much a frame's estimates move as its priors do (0:
+    the image decides, 1: the prior passes). And `center_closer`: the share where the 3D centre ends closer.
+    """
+    p = np.stack(list(priors))  # (K, N, 8)
+    e = np.stack(list(estimates))
+    t = np.broadcast_to(truth[None], p.shape)
+    need, made = t - p, e - p
+    out: dict[str, Any] = {}
+    for name, c in PRIOR_USE_COLUMNS.items():
+        n, m = need[..., c].ravel(), made[..., c].ravel()
+        big = np.abs(n) >= PRIOR_USE_MIN_M
+        row = {
+            "slope": float(np.sum(n * m) / max(np.sum(n * n), 1e-12)),
+            "right_way": float(np.mean(np.sign(m[big]) == np.sign(n[big]))) if big.any() else float("nan"),
+            "smaller": float(np.mean(np.abs(t[..., c] - e[..., c]) < np.abs(n.reshape(t[..., c].shape)))),
+        }
+        if c < 3:
+            row["spread_ratio"] = float(
+                e[..., c].std(axis=0).mean() / max(p[..., c].std(axis=0).mean(), 1e-12)
+            )
+        out[name] = row
+    out["center_closer"] = float(
+        np.mean(np.linalg.norm(t[..., :3] - e[..., :3], axis=-1) < np.linalg.norm(need[..., :3], axis=-1))
+    )
+    return out
+
+
 def prior_estimate(priors: np.ndarray) -> dict[str, np.ndarray]:
     """Priors as if they were a head's estimates (the prior alone: the reference)."""
     return {"center": priors[:, :3], "axis": priors[:, 3:6], "size": priors[:, 6:8]}
@@ -918,15 +979,24 @@ def evaluate(args: argparse.Namespace) -> None:
                 "across_frames": across_frames(frames, est),
             }
             if specs[name].kind in PRIOR_KINDS:
-                gains, alone = [], []
+                gains, alone, outs = [], [], []
                 for p in synthetic:
-                    e = errors(
-                        frames, records, estimate(real, one, spec, scale, dino, args.device, priors=p)[name]
-                    )
+                    raw = estimate(real, one, spec, scale, dino, args.device, priors=p)[name]
+                    e = errors(frames, records, raw)
                     gains.append(e["center"])
                     alone.append(errors(frames, records, prior_estimate(p))["center"])
+                    outs.append(np.concatenate([raw["center"], raw["axis"], raw["size"]], axis=1))
                 row["gain_curve (synthetic priors)"] = gain_curve(
                     np.concatenate(gains), np.concatenate(alone)
+                )
+                use = prior_use(truth_cylinders(frames, records), synthetic, outs)
+                row["prior_use (synthetic priors)"] = use
+                z = use["center_z"]
+                print(
+                    f"  {name}: depth (the pinch z) corrected the right way {100 * z['right_way']:.0f} %, "
+                    f"its error smaller {100 * z['smaller']:.0f} % (slope {z['slope']:.2f}); the 3D centre closer "
+                    f"{100 * use['center_closer']:.0f} %",
+                    flush=True,
                 )
             result[f"{path.parent.name}/{name}"] = row
             print(f"{name}: {row['all']}")
