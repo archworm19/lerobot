@@ -370,42 +370,53 @@ _JPEG_C = (
 )
 
 
+_JPEG_CONSTANTS: dict[str, dict[str, torch.Tensor]] = {}
+
+
+def _jpeg_constants(dev: torch.device) -> dict[str, torch.Tensor]:
+    """`jpeg`'s constants on `dev`, made once (a host-to-device copy synchronizes: not on every step)."""
+    key = str(dev)
+    if key not in _JPEG_CONSTANTS:
+        k = np.arange(8)
+        dct = np.cos((2 * k[None] + 1) * k[:, None] * np.pi / 16) * np.sqrt(2.0 / 8)
+        dct[0] /= np.sqrt(2.0)
+        host = {
+            "rgb_to_ycc": [[0.299, 0.587, 0.114], [-0.168736, -0.331264, 0.5], [0.5, -0.418688, -0.081312]],
+            "ycc_to_rgb": [[1.0, 0.0, 1.402], [1.0, -0.344136, -0.714136], [1.0, 1.772, 0.0]],
+            "offset": [0.0, 128.0, 128.0],
+            "dct": dct,
+            "tables": [_JPEG_Y, _JPEG_C, _JPEG_C],
+        }
+        _JPEG_CONSTANTS[key] = {
+            n: torch.as_tensor(np.asarray(v), dtype=torch.float32).to(dev) for n, v in host.items()
+        }
+    return _JPEG_CONSTANTS[key]
+
+
 def jpeg(x: torch.Tensor, quality: torch.Tensor) -> torch.Tensor:
     """Frames (B, 3, H, W) in [0, 1] through JPEG on their device: 4:2:0 chroma, the 8 x 8 DCT quantized by the
     standard tables scaled to each frame's `quality` (B,; the IJG scaling), and back. (torchvision's encoder takes CPU
     tensors only on the pods' version: a step's batch through it took ~1 s.)
     """
     b, _, h, w = x.shape
-    dev = x.device
-    m = torch.tensor(
-        [[0.299, 0.587, 0.114], [-0.168736, -0.331264, 0.5], [0.5, -0.418688, -0.081312]], device=dev
-    )
-    ycc = (
-        torch.einsum("ij,bjhw->bihw", m, x * 255.0)
-        + torch.tensor([0.0, 128.0, 128.0], device=dev)[None, :, None, None]
-    )
+    c = _jpeg_constants(x.device)
+    offset = c["offset"][None, :, None, None]
+    ycc = torch.einsum("ij,bjhw->bihw", c["rgb_to_ycc"], x * 255.0) + offset
     chroma = nn.functional.avg_pool2d(ycc[:, 1:], 2, ceil_mode=True)
     ycc = torch.cat([ycc[:, :1], nn.functional.interpolate(chroma, size=(h, w), mode="nearest")], dim=1)
     ph, pw = (-h) % 8, (-w) % 8
     ycc = nn.functional.pad(ycc, (0, pw, 0, ph), mode="replicate") - 128.0
-    k = torch.arange(8, device=dev, dtype=torch.float32)
-    dct = torch.cos((2 * k[None] + 1) * k[:, None] * torch.pi / 16) * torch.sqrt(
-        torch.tensor(2.0 / 8, device=dev)
-    )
-    dct[0] /= torch.sqrt(torch.tensor(2.0, device=dev))
+    dct = c["dct"]
     hh, ww = (h + ph) // 8, (w + pw) // 8
     blocks = ycc.reshape(b, 3, hh, 8, ww, 8).permute(0, 1, 2, 4, 3, 5)  # (B, 3, hh, ww, 8, 8)
     coef = dct @ blocks @ dct.T
     q = quality.float().clamp(1, 100)
     scale = torch.where(q < 50, 5000.0 / q, 200.0 - 2 * q)  # (the IJG library's)
-    tables = torch.tensor([_JPEG_Y, _JPEG_C, _JPEG_C], device=dev, dtype=torch.float32)  # (3, 8, 8)
-    step = ((tables[None] * scale[:, None, None, None] + 50) / 100).floor().clamp(min=1)  # (B, 3, 8, 8)
+    step = ((c["tables"][None] * scale[:, None, None, None] + 50) / 100).floor().clamp(min=1)  # (B, 3, 8, 8)
     step = step[:, :, None, None]
     coef = torch.round(coef / step) * step
     back = (dct.T @ coef @ dct).permute(0, 1, 2, 4, 3, 5).reshape(b, 3, hh * 8, ww * 8)[:, :, :h, :w] + 128.0
-    back = back - torch.tensor([0.0, 128.0, 128.0], device=dev)[None, :, None, None]
-    inv = torch.tensor([[1.0, 0.0, 1.402], [1.0, -0.344136, -0.714136], [1.0, 1.772, 0.0]], device=dev)
-    return (torch.einsum("ij,bjhw->bihw", inv, back) / 255.0).clamp(0, 1)
+    return (torch.einsum("ij,bjhw->bihw", c["ycc_to_rgb"], back - offset) / 255.0).clamp(0, 1)
 
 
 def camera_augment(
