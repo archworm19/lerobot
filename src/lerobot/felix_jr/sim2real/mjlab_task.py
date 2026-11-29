@@ -55,6 +55,17 @@ STALL_NM = robot.GRIPPER_STALL_NM  # (the STS3215's, every joint's servo)
 FIXED_PADS, MOVING_PADS, ARM_TABLE = "fixed_pads", "moving_pads", "arm_table"  # the contact sensors' names
 REACH_STD_M = 0.05
 HELD_MAX_TILT_DEG = 10.0  # held only upright within this
+# the lift target (`mjlab_env.env_cfg(lift_target=...)`): paid while held, by the pinch point's distance to it
+TARGET_STD_M = 0.02
+AT_TARGET_M = 0.02  # at the target: the pinch point within this of it (the evaluation's measure)
+# the squeeze while held (`env_cfg(squeeze=True)`), in the simulator's load (the gripper servo's torque over its stall
+# torque, closing positive: `grip_load`). The robot's load reads higher for the same grip: real = 0.92 x sim + 4.5
+# points (the grip trials pyri6 and feno2 replayed, `grip_sim`, 12 closes, residual 1.3 points RMS, 2026-11-29). The
+# band's centre is the robot's 16 % (10 units past contact, settled: held 30 s five times; `tuning_notes.md` 3.10),
+# the penalty above its 19 % (the servo's overload protection trips over ~20 % for ~2 s, and then drops the torque).
+SQUEEZE_LOAD = 0.125
+SQUEEZE_STD = 0.03
+OVERLOAD_LOAD = 0.157
 
 
 def gripper_rad_per_unit(model: XleRobotModel, arm: str) -> float:
@@ -180,6 +191,48 @@ def servo_loads(env: "ManagerBasedRlEnv") -> "torch.Tensor":
     return env.sim.data.actuator_force / STALL_NM
 
 
+def grip_load(env: "ManagerBasedRlEnv") -> "torch.Tensor":
+    """The gripper servo's load closing (its torque over the stall torque; positive squeezing: the sign flipped)."""
+    cache = getattr(env, "_felix_gripper_actuator", None)
+    if cache is None:
+        names = list(env.scene["robot"].actuator_names)
+        cache = env._felix_gripper_actuator = names.index(robot.GRIPPER)  # type: ignore[attr-defined]
+    return -env.sim.data.actuator_force[:, cache] / STALL_NM
+
+
+def lift_target(env: "ManagerBasedRlEnv") -> "torch.Tensor":
+    """Each world's lift target, root frame (N, 3): its start pool's draw (`pool_reset.PoolReset.target`)."""
+    from .pool_reset import pool_reset
+
+    term = pool_reset(env)
+    if term is None or term.lift is None:
+        raise ValueError(
+            "the lift target needs a start pool reset with `lift_target` set (`mjlab_env.env_cfg`)"
+        )
+    return term.target
+
+
+def lift_target_in_root(env: "ManagerBasedRlEnv") -> "torch.Tensor":
+    """The lift target in the root frame (an observation: the harness plans it, so not privileged)."""
+    return lift_target(env)
+
+
+def lift_target_in_pinch(env: "ManagerBasedRlEnv") -> "torch.Tensor":
+    """The lift target in the pinch frame: where it is from the jaws (an observation)."""
+    from .mjlab_object import rotate_inverse
+
+    pos, quat = pinch_pose(env)
+    return rotate_inverse(quat, lift_target(env) - pos)
+
+
+def target_distance(env: "ManagerBasedRlEnv") -> "torch.Tensor":
+    """The pinch point's distance to the lift target (m)."""
+    import torch
+
+    pos, _ = pinch_pose(env)
+    return torch.linalg.norm(pos - lift_target(env), dim=1)
+
+
 def _touching(env: "ManagerBasedRlEnv", sensor: str) -> "torch.Tensor":
     found = env.scene[sensor].data.found
     return (found > 0).any(dim=1).float()
@@ -230,6 +283,25 @@ def held(env: "ManagerBasedRlEnv", obj: "MjlabCylinder") -> "torch.Tensor":
     """
     upright = obj.upright(env, HELD_MAX_TILT_DEG)
     return (rise(env, obj) >= HELD_FRACTION).float() * both_fingers(env) * upright.float()
+
+
+def to_target(env: "ManagerBasedRlEnv", obj: "MjlabCylinder", std: float = TARGET_STD_M) -> "torch.Tensor":
+    """While held (`held`): exp(-(the pinch point's distance to the lift target / std)^2); 0 otherwise."""
+    import torch
+
+    return held(env, obj) * torch.exp(-((target_distance(env) / std) ** 2))
+
+
+def squeeze(env: "ManagerBasedRlEnv", obj: "MjlabCylinder") -> "torch.Tensor":
+    """While held: exp(-((the grip's load - `SQUEEZE_LOAD`) / `SQUEEZE_STD`)^2), the band the robot's servo keeps."""
+    import torch
+
+    return held(env, obj) * torch.exp(-(((grip_load(env) - SQUEEZE_LOAD) / SQUEEZE_STD) ** 2))
+
+
+def overload(env: "ManagerBasedRlEnv") -> "torch.Tensor":
+    """The grip's load past `OVERLOAD_LOAD` (0 below): a penalty's term, held or not (the servo protects itself)."""
+    return (grip_load(env) - OVERLOAD_LOAD).clamp(min=0.0)
 
 
 def swing(env: "ManagerBasedRlEnv", obj: "MjlabCylinder") -> "torch.Tensor":

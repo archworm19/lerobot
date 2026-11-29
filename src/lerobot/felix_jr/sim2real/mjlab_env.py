@@ -54,7 +54,15 @@ REWARD_WEIGHTS = {  # (per step; a starting point, to tune from the curves)
     "action_rate": -0.01,
     "swing": -0.2,  # (the object's angular speed while lifted, rad/s: a bottle swinging at ~2 rad/s costs a fifth of held)
     "failed": -5.0,  # (an episode ended by a failure: the arm on the table, the object tipped)
+    # with a lift target (`env_cfg(lift_target=...)`): near it while held, as much as held itself
+    "to_target": 2.0,
+    # with the squeeze (`env_cfg(squeeze=True)`): the robot's band while held; past the servo's protection, held or not
+    # (-10 x the load past it: 2 points past costs a tenth of held)
+    "squeeze": 0.5,
+    "overload": -10.0,
 }
+# the lift target's draw about each start's planned grasp (`pool_reset.PoolReset.draw_targets`): the harness's lifts
+LIFT_TARGET = {"up_m": (0.03, 0.08), "side_m": 0.015}
 # the start pool's mix (`start_pool`): uniform, as OmniReset samples its resets (no curriculum; 2026-11-21: the first
 # runs' mix, attack 0.2 / at_object 0.5 / in_jaws 0.2 / lifted 0.1, had the easy pools solved in 20 iterations)
 POOL_WEIGHTS = {"attack": 0.25, "at_object": 0.25, "in_jaws": 0.25, "lifted": 0.25}
@@ -259,6 +267,9 @@ def env_cfg(
     grasp_point_fit: str = "side",
     appearance: bool = False,
     view_noise: Mapping[str, Any] | None = None,
+    lift_target: Mapping[str, Any] | None = None,
+    squeeze: bool = False,
+    episode_s: float = EPISODE_S,
 ) -> "ManagerBasedRlEnvCfg":
     """The grasp-and-lift environment: `body` on the table at `table_z`, the arm from `start` (the module docstring).
 
@@ -279,6 +290,11 @@ def env_cfg(
     grasps, multi1's; "steep" for grasps up to 60 deg from above, multi2's): the reach reward's target.
     `size_error_m`: for a pool whose objects vary in size, the error in the radius and height the actor is told, drawn
     at each reset and kept for the episode (std, m; with `randomize` only).
+    `lift_target` (e.g. `LIFT_TARGET`; a start pool with its planned grasps): a target for the pinch point drawn at each
+    reset about the start's planned grasp (`pool_reset.PoolReset.draw_targets`), observed by actor and critic (root and
+    pinch frames: the harness plans it, so not privileged), paid while held by its distance (`mjlab_task.to_target`).
+    `squeeze`: the grip's load paid in the robot's band while held, and past its servo's protection penalized
+    (`mjlab_task.squeeze`, `overload`). `episode_s`: the episode's length (longer: the holds' test).
     """
     require_package("mjlab", extra="felix_jr_gpu")
     from mjlab.actuator import XmlActuatorCfg
@@ -342,8 +358,20 @@ def env_cfg(
         else None
     )
 
+    if lift_target is not None and start_pool is None:
+        raise ValueError("a lift target needs a start pool (its starts' planned grasps)")
+    target_terms = (
+        {
+            "lift_target_in_root": ObservationTermCfg(func=task.lift_target_in_root),
+            "lift_target_in_pinch": ObservationTermCfg(func=task.lift_target_in_pinch),
+        }
+        if lift_target is not None
+        else {}
+    )
+
     def group(object_terms: dict[str, Any]) -> dict[str, Any]:
-        # (in the order checkpoints were trained with: the object's pose after the joints, its size, if any, last)
+        # (in the order checkpoints were trained with: the object's pose after the joints, its size, if any, then the
+        # lift target, if any, last)
         size = {"object_size": object_terms["object_size"]} if "object_size" in object_terms else {}
         return {
             "joint_pos": ObservationTermCfg(
@@ -356,6 +384,7 @@ def env_cfg(
             "finger_contacts": ObservationTermCfg(func=task.finger_contacts),
             "actions": ObservationTermCfg(func=base_mdp.last_action),
             **size,
+            **target_terms,
         }
 
     actor_object, critic_object = cyl.observation_terms(
@@ -396,6 +425,7 @@ def env_cfg(
                     "pool_weights": dict(pool_weights or POOL_WEIGHTS),
                     "robot": SceneEntityCfg("robot"),
                     "object": cyl,
+                    "lift_target": None if lift_target is None else dict(lift_target),
                 },
             ),
         }
@@ -445,6 +475,16 @@ def env_cfg(
         events.update(look.events())
     if view_noise is not None:  # (after the pool's reset: the dict's order is the order mjlab applies them)
         events["view_noise"] = EventTermCfg(func=ViewNoise, mode="reset", params=dict(view_noise))
+    extra_rewards: dict[str, RewardTermCfg] = {}
+    if lift_target is not None:
+        extra_rewards["to_target"] = RewardTermCfg(
+            func=task.to_target, weight=REWARD_WEIGHTS["to_target"], params={"obj": cyl}
+        )
+    if squeeze:
+        extra_rewards["squeeze"] = RewardTermCfg(
+            func=task.squeeze, weight=REWARD_WEIGHTS["squeeze"], params={"obj": cyl}
+        )
+        extra_rewards["overload"] = RewardTermCfg(func=task.overload, weight=REWARD_WEIGHTS["overload"])
     return ManagerBasedRlEnvCfg(
         scene=SceneCfg(
             num_envs=num_envs, env_spacing=0.0, entities=entities, sensors=task.sensors(cyl.contact_match())
@@ -466,6 +506,7 @@ def env_cfg(
             "action_rate": RewardTermCfg(func=base_mdp.action_rate_l2, weight=REWARD_WEIGHTS["action_rate"]),
             "swing": RewardTermCfg(func=task.swing, weight=REWARD_WEIGHTS["swing"], params={"obj": cyl}),
             "failed": RewardTermCfg(func=base_mdp.is_terminated, weight=REWARD_WEIGHTS["failed"]),
+            **extra_rewards,
         },
         terminations={
             "time_out": TerminationTermCfg(func=base_mdp.time_out, time_out=True),
@@ -477,7 +518,7 @@ def env_cfg(
         },
         sim=sim_cfg(),
         decimation=DECIMATION,
-        episode_length_s=EPISODE_S,
+        episode_length_s=episode_s,
     )
 
 

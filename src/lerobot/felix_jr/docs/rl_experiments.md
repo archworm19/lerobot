@@ -400,3 +400,29 @@ held-out pool as it is saved, beside the trainer, and `eval.json`'s `held_out` i
   69.2 ms against 67.7. The first multi-size run (`20261122_164732`, stopped at ~iteration 250 to profile) ran at
   3.0 s an iteration; held out 90.7 % at 100 iterations, 95.3 % at 200 (on par with one object's runs).
 - Then fewer privileged observations (the finger contacts dropped).
+
+### 2026-11-29: the lift target and the squeeze (built; the run next)
+
+- **Why:** the lift was the object's rise above where it stood (`rise`, out of `LIFT_M`), so knowing it was done needed
+  the object's pose: with estimates the holds broke where the policy steered by them (the students' DAgger patched it,
+  `student_distillation.md`). And the gripper's target random-walks open while held (above, 2026-11-22): nothing paid
+  for keeping it closed; a finger off is now most of the image student's lost holds.
+- **The lift target** (`env_cfg(lift_target=LIFT_TARGET)`, `train --lift-target`): each start's planned grasp's pinch
+  point (its bank anchor's `root_from_pinch`; pools format 5, `grasp_pinch`, added to existing pools by
+  `start_pool <bank> --add-grasps <pool>...`; checked: in-jaws starts 3 mm from it, attack starts 6 cm back), moved
+  up 3-8 cm and sideways up to 1.5 cm at each reset (`PoolReset.draw_targets`): the lift the harness plans. Observed by
+  actor and critic, last, in the root and the pinch frames (the harness plans it: not privileged, the students get it
+  too). Paid while held: `to_target` = held x exp(-(d / 2 cm)^2), weight 2.0 (as held). `rise` kept (its 3 cm the
+  shaping up to held; every target above it).
+- **The squeeze** (`env_cfg(squeeze=True)`, `train --squeeze`), in the simulator's load (`grip_load`: the gripper
+  servo's torque over its stall torque, closing positive): the robot reads higher for the same grip, real = 0.92 x sim
+  + 4.5 points (pyri6 and feno2 replayed, `grip_sim`, 12 closes, 1.3 points RMS); so `squeeze` = held x
+  exp(-((load - 0.125) / 0.03)^2), weight 0.5 (the robot's 16 %: 10 units past contact, settled, held 30 s,
+  `tuning_notes.md` 3.10), and `overload` = -10 x the load past 0.157 (the robot's 19 %: its protection trips over ~20 %
+  for ~2 s, then drops the torque), held or not.
+- **Measured** (`train.evaluate`, the watcher's evaluations, `hold_eval` for any episode length): held at the end and at
+  some point, at the target at the end (held, the pinch within 2 cm), the grip's load while held (median, p10, p90,
+  the share past the overload). `hold_eval <run>/train --episode-s 24`: the holds over twice the trained episode.
+- **The run** (`cloud/scratch/scripts/teacher_lift_run.sh`): the old teacher (`20261125_154528`, `model_600`) over
+  24 s as the baseline, the new one (as it, plus `--lift-target --squeeze`, 1500 iterations), its holds over 12 and 24 s.
+

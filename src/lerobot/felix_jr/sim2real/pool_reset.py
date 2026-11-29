@@ -16,6 +16,10 @@ term keeps only what is not in the model: each world's start (`rows`: its pool, 
 size error (`size_error`), and, if the actor is told an estimated pose (`pose_estimate`), the episode's estimate
 (`estimate`: the object's `draw_estimate`, from the start's own perception offset). A pool of one object declares nothing: no field per world, nothing recomputed.
 
+A lift target (`params["lift_target"]`, `mjlab_env.env_cfg`'s): each reset world's target for the pinch point, its
+start's planned grasp (`StartPool.grasp_pinch`) moved up by `up_m` (uniform in the range) and sideways by up to `side_m`
+on each horizontal axis (uniform): the lift the harness would plan (`target`, root frame; `mjlab_task.lift_target_*`).
+
 `pool_reset(env)`: the environment's term (mjlab's event manager keeps a built term in its config's `func`).
 """
 
@@ -79,6 +83,15 @@ class PoolReset:
         self.size_error = torch.zeros(
             env.num_envs, 2, device=dev
         )  # the actor's radius and height off by this
+        # each world's lift target (root frame), drawn at its reset about its start's planned grasp
+        self.lift = params.get("lift_target")
+        self.target = torch.zeros(env.num_envs, 3, device=dev)
+        if self.lift is not None:
+            if self.pool.grasp_pinch is None:
+                raise ValueError(
+                    f"{self.path}: no planned grasps for the lift target (`start_pool --add-grasps <bank> <pool>`)"
+                )
+            self.grasp = torch.as_tensor(self.pool.grasp_pinch, device=dev, dtype=torch.float32)
 
     def __call__(
         self,
@@ -88,6 +101,7 @@ class PoolReset:
         pool_weights: Mapping[str, float],
         robot: Any,
         object: Any,  # noqa: A002  (the entity's role, as mjlab's own terms name theirs)
+        lift_target: Mapping[str, Any] | None = None,
     ) -> None:
         """A start for each world in `env_ids` (the params are `__init__`'s, as mjlab passes them each call)."""
         if len(env_ids) == 0:
@@ -107,6 +121,21 @@ class PoolReset:
         if self.sized:
             object.write(env, env_ids, self.objects[rows])
             self.size_error[env_ids] = object.draw_size_error(len(env_ids), rows.device)
+        if self.lift is not None:
+            self.target[env_ids] = self.draw_targets(rows)
+
+    def draw_targets(self, rows: "torch.Tensor") -> "torch.Tensor":
+        """Lift targets for the starts `rows` (root frame): each's planned grasp, up and sideways (the docstring)."""
+        import torch
+
+        assert self.lift is not None
+        n, dev = len(rows), rows.device
+        lo, hi = (float(v) for v in self.lift["up_m"])
+        side = float(self.lift.get("side_m", 0.0))
+        offset = torch.empty(n, 3, device=dev)
+        offset[:, :2] = (2 * torch.rand(n, 2, device=dev) - 1) * side
+        offset[:, 2] = lo + (hi - lo) * torch.rand(n, device=dev)
+        return self.grasp[rows] + offset
 
     def _draw(self, n: int) -> "torch.Tensor":
         """`n` starts: a pool each by the weights, then a start of it at random."""

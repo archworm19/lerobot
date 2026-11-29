@@ -105,6 +105,21 @@ class Start:
     perception_root: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
 
+def bank_anchors(
+    lines: Sequence[Mapping[str, Any]], placements: "set[int] | None" = None
+) -> list[dict[str, Any]]:
+    """A bank's anchors in order, each its placement's line with `anchor` the one grasp.
+
+    `StartSampler.anchors`: a start pool's `anchor` indexes this list, made with the pool's `placements`.
+    """
+    return [
+        {**line, "anchor": a}
+        for line in lines
+        if placements is None or line["placement"]["index"] in placements
+        for a in (line.get("anchors") or ([line["anchor"]] if line["anchor"] is not None else []))
+    ]
+
+
 class StartSampler:
     """Starts from the anchors of the bank at `path` (the module docstring)."""
 
@@ -128,12 +143,7 @@ class StartSampler:
             )
         # each grasp a placement accepted is an anchor of its own (`anchors`; a bank before it: `anchor` alone)
         # (`placements`: only those placements' anchors, by index: a train or held-out split, `start_pool --holdout`)
-        self.anchors = [
-            {**line, "anchor": a}
-            for line in lines
-            if placements is None or line["placement"]["index"] in placements
-            for a in (line.get("anchors") or ([line["anchor"]] if line["anchor"] is not None else []))
-        ]
+        self.anchors = bank_anchors(lines, placements)
         if not self.anchors:
             raise ValueError(f"{path} has no anchors")
         weights = np.array([self.config.pool_weights.get(p, 0.0) for p in POOLS], dtype=float)

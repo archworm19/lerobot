@@ -42,8 +42,10 @@ if TYPE_CHECKING:
 POOLS = ("attack", "at_object", "in_jaws", "lifted")
 # the pool file's version: 1 one object's size (`object_size`), 2 a size a start (`objects`), 3 the shape named and its
 # columns (`shape`, `object_columns`: `ObjectRecord.columns`, checked when read; older versions are cylinders), 4 where
-# perception put each start's object (`perception_root`; older pools: none, zeros); all read still
-FORMAT = 4
+# perception put each start's object (`perception_root`; older pools: none, zeros), 5 each start's planned grasp's pinch
+# point (`grasp_pinch`: its anchor's, root frame; the lift target's base; older pools: none, `add_grasps` adds it);
+# all read still
+FORMAT = 5
 SPLIT_KEYS = ("random", "ahead", "side", "diameter", "height")
 FREE_JOINT = (
     "floating_base_joint"  # (the object's: unnamed in `scene`, named by mjlab; `mjlab_env._joint_slices`)
@@ -93,6 +95,9 @@ class StartPool:
     perception: np.ndarray | None = (
         None  # (N, 3): where perception put each start's object, against where it is
     )
+    grasp_pinch: np.ndarray | None = (
+        None  # (N, 3): the start's anchor's planned grasp, its pinch point (root frame)
+    )
 
     @property
     def sizes_vary(self) -> bool:
@@ -126,6 +131,7 @@ class StartPool:
             shape=np.array(self.shape),
             object_columns=np.array(ObjectRecord.columns(self.shape)),
             perception_root=self.perception,
+            **({} if self.grasp_pinch is None else {"grasp_pinch": self.grasp_pinch}),
             pool=self.pool,
             anchor=self.anchor,
             objects=self.objects,
@@ -164,6 +170,7 @@ class StartPool:
             z["placements"] if "placements" in z.files and len(z["placements"]) else None,
             shape,
             z["perception_root"] if "perception_root" in z.files else None,  # (formats 1-3: none, zeros)
+            z["grasp_pinch"] if "grasp_pinch" in z.files else None,  # (formats 1-4: none; `add_grasps`)
         )
 
     def __post_init__(self) -> None:
@@ -181,6 +188,9 @@ class StartPool:
             for kind in ("qpos", "qvel", "ctrl")
             for name, v in getattr(self, kind).items()
         }
+        if self.grasp_pinch is not None:
+            self.grasp_pinch = np.asarray(self.grasp_pinch, dtype=np.float64).reshape(-1, 3)
+            lengths["grasp_pinch"] = len(self.grasp_pinch)
         wrong = {k: v for k, v in (lengths | {"anchor": len(self.anchor)}).items() if v != n}
         if wrong:
             raise ValueError(f"a pool of {n} starts with arrays of other lengths: {wrong}")
@@ -231,6 +241,7 @@ def _draw(task: tuple[str, int]) -> dict[str, Any]:
         "ctrl": {name: d.ctrl[a : a + 1].copy() for a, name in enumerate(lay["actuators"])},
         "object": ObjectRecord.from_record(line).vectors()[0],
         "perception": np.array(start.perception_root),
+        "grasp_pinch": np.array(_sampler.anchors[start.anchor]["anchor"]["root_from_pinch"])[:3, 3],
         "table_z": line["bottom_root"][2],
     }
 
@@ -269,7 +280,35 @@ def draw_pool(
         None if placements is None else np.array(sorted(placements)),
         Cylinder.SHAPE,
         np.array([r["perception"] for r in rows]),
+        np.array([r["grasp_pinch"] for r in rows]),
     )
+
+
+def grasp_pinches(bank_path: Path, pool: StartPool) -> np.ndarray:
+    """Each of `pool`'s starts' planned grasp's pinch point (N, 3; root frame), from its anchor in the bank.
+
+    The anchors listed as the pool's sampler listed them (`starts.bank_anchors` with the pool's placements).
+    """
+    from . import bank
+    from .starts import bank_anchors
+
+    _, lines = bank.load(bank_path)
+    placements = None if pool.placements is None else {int(p) for p in pool.placements}
+    anchors = bank_anchors(lines, placements)
+    if int(pool.anchor.max()) >= len(anchors):
+        raise ValueError(
+            f"{bank_path}: {len(anchors)} anchors, the pool's starts index up to {int(pool.anchor.max())}"
+        )
+    return np.array([np.array(anchors[int(a)]["anchor"]["root_from_pinch"])[:3, 3] for a in pool.anchor])
+
+
+def add_grasps(bank_path: Path, paths: Sequence[Path]) -> None:
+    """Each pool file in `paths` given its starts' planned grasps (`grasp_pinch`), saved in place (format 5)."""
+    for path in paths:
+        pool = StartPool.load(path)
+        pool.grasp_pinch = grasp_pinches(bank_path, pool)
+        pool.save(path)
+        print(f"{path}: {len(pool)} starts given their grasps", flush=True)
 
 
 def placement_coordinate(placement: Mapping[str, Any], base_xy: Sequence[float], key: str) -> float:
@@ -330,7 +369,15 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("bank", type=Path)
-    parser.add_argument("out", type=Path, help="the pool (.npz; under a scratch/ folder)")
+    parser.add_argument("out", type=Path, nargs="?", help="the pool (.npz; under a scratch/ folder)")
+    parser.add_argument(
+        "--add-grasps",
+        type=Path,
+        nargs="+",
+        default=None,
+        metavar="POOL",
+        help="give existing pools (drawn from this bank) their starts' planned grasps (format 5), no drawing",
+    )
     parser.add_argument("--per-pool", nargs="+", default=[f"{p}=1024" for p in POOLS], metavar="POOL=N")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--workers", type=int, default=1)
@@ -358,6 +405,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         "--plot-only", action="store_true", help="only the plot (a split previewed): no pools drawn"
     )
     args = parser.parse_args(argv)
+    if args.add_grasps:
+        add_grasps(args.bank, args.add_grasps)
+        return
+    if args.out is None:
+        parser.error("the pool to draw (out), or --add-grasps")
     per_pool = {k: int(v) for k, v in (item.split("=") for item in args.per_pool)}
     unknown = set(per_pool) - set(POOLS)
     if unknown:

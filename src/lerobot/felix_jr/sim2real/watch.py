@@ -61,11 +61,15 @@ def alive(pid: int | None) -> bool:
 
 
 def log_eval(writer: Any, result: dict[str, Any], step: int, tag: str = "held_out") -> None:
-    """`train.evaluate`'s result into tensorboard at `step`: `<tag>/<pool>/held_at_end`, `.../held_ever`."""
+    """`train.evaluate`'s result into tensorboard at `step`.
+
+    `<tag>/<pool>/held_at_end`, `.../held_ever` (and `at_target_at_end` with a lift target), `<tag>/grip_load_held/<stat>`.
+    """
     for name, row in result.items():
         if isinstance(row, dict):
-            for key in ("held_at_end", "held_ever"):
-                writer.add_scalar(f"{tag}/{name}/{key}", row[key], step)
+            for key, value in row.items():
+                if key != "n" and isinstance(value, float):
+                    writer.add_scalar(f"{tag}/{name}/{key}", value, step)
     writer.flush()
 
 

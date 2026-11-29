@@ -134,20 +134,32 @@ def evaluate(env: Any, wrapped: Any, policy: Any) -> dict[str, Any]:
         raise ValueError("evaluating needs an environment whose starts are a pool's")
     which = np.array(term.pools_of_worlds())  # (each world's start pool, from the reset just done)
     cyl = obj.of(env)  # (the environment's object)
+    targeted = term.lift is not None
     ever = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
     done = torch.zeros_like(ever)
     held_at_end = torch.zeros_like(ever)
+    at_target_at_end = torch.zeros_like(ever)
     holding = task.held(env, cyl) > 0
+    near = holding & (task.target_distance(env) < task.AT_TARGET_M) if targeted else holding
+    loads = []  # (the grip's load at each held step)
     with torch.inference_mode():
         for _ in range(int(env.max_episode_length)):
-            before = holding  # (a world whose episode ends in this step is reset within it: its end is the step before)
+            # (a world whose episode ends in this step is reset within it: its end is the step before)
+            before, near_before = holding, near
             obs, _, dones, _ = wrapped.step(policy(obs))
             holding = task.held(env, cyl) > 0
+            if targeted:
+                near = holding & (task.target_distance(env) < task.AT_TARGET_M)
             ended = dones.bool() & ~done
             held_at_end |= ended & before
+            at_target_at_end |= ended & near_before
             ever |= (holding & ~done & ~ended) | (ended & before)
             done |= ended
+            counted = holding & ~done
+            if counted.any():
+                loads.append(task.grip_load(env)[counted])
         held_at_end |= ~done & holding
+        at_target_at_end |= ~done & near
     out: dict[str, Any] = {"worlds": env.num_envs}
     for name in ("all", *POOLS):
         mask = np.ones(env.num_envs, bool) if name == "all" else which == name
@@ -158,6 +170,16 @@ def evaluate(env: Any, wrapped: Any, policy: Any) -> dict[str, Any]:
                 "held_at_end": float(held_at_end[m].float().mean()),
                 "held_ever": float(ever[m].float().mean()),
             }
+            if targeted:
+                out[name]["at_target_at_end"] = float(at_target_at_end[m].float().mean())
+    if loads:  # (the squeeze: the grip's load while held, and how often past the servo's protection)
+        held_loads = torch.cat(loads)
+        out["grip_load_held"] = {
+            "median": float(held_loads.median()),
+            "p10": float(held_loads.quantile(0.1)),
+            "p90": float(held_loads.quantile(0.9)),
+            "over_overload": float((held_loads > task.OVERLOAD_LOAD).float().mean()),
+        }
     return out
 
 
@@ -215,6 +237,22 @@ def main(argv: list[str] | None = None) -> None:
         default=1000 * SIZE_ERROR_M,
         help="objects of several sizes: the error in the size the actor is told, an episode's (std)",
     )
+    parser.add_argument(
+        "--lift-target",
+        action="store_true",
+        help="a lift target for the pinch point at each reset (`mjlab_env.LIFT_TARGET`), observed, paid while held",
+    )
+    parser.add_argument(
+        "--lift-up-mm", type=float, nargs=2, default=None, metavar=("LO", "HI"), help="the target's rise (mm)"
+    )
+    parser.add_argument(
+        "--lift-side-mm", type=float, default=None, help="the target's sideways spread (mm, each axis)"
+    )
+    parser.add_argument(
+        "--squeeze",
+        action="store_true",
+        help="the grip's load paid in the robot's band while held, past its servo's protection penalized",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--logger", choices=("tensorboard", "wandb"), default="tensorboard")
     parser.add_argument("--log-dir", type=Path, default=None)
@@ -252,6 +290,13 @@ def main(argv: list[str] | None = None) -> None:
         sibling = args.pool.with_name(args.pool.name.replace("_train.npz", "_test.npz"))
         eval_pool = sibling if sibling.is_file() else None
 
+    lift_target = None
+    if args.lift_target:
+        lift_target = dict(me.LIFT_TARGET)
+        if args.lift_up_mm is not None:
+            lift_target["up_m"] = (args.lift_up_mm[0] / 1000, args.lift_up_mm[1] / 1000)
+        if args.lift_side_mm is not None:
+            lift_target["side_m"] = args.lift_side_mm / 1000
     model = XleRobotModel.load(args.model)
     cfg = me.env_cfg(
         model,
@@ -265,6 +310,8 @@ def main(argv: list[str] | None = None) -> None:
         estimate_noise_m=args.estimate_noise_mm / 1000,
         grasp_point_fit=args.grasp_point_fit,
         randomize=True,
+        lift_target=lift_target,
+        squeeze=args.squeeze,
     )
     cfg.seed = args.seed
     env = me.make_env(cfg, device=device)
@@ -282,6 +329,8 @@ def main(argv: list[str] | None = None) -> None:
         "object_pose": args.object_pose,
         "estimate_noise_m": args.estimate_noise_mm / 1000,
         "grasp_point_fit": args.grasp_point_fit,
+        "lift_target": lift_target,
+        "squeeze": args.squeeze,
         "reward_weights": me.REWARD_WEIGHTS,
         "action": {
             "arm_step_deg": task.ARM_STEP_DEG,

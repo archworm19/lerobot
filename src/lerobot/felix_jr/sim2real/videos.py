@@ -208,13 +208,16 @@ def make_video_env(
     sensors: tuple[Any, ...] = (),
     appearance: bool | None = None,
     view_noise: Any = None,
+    episode_s: float | None = None,
 ) -> tuple[Any, Any]:
     """An environment as a run's (`settings.json`), every pool equally likely: (the env, its rsl_rl wrapper).
 
     `pool`: its starts (default: the run's held-out pool, `eval_pool`, if it has one, else its training pool).
     `sensors`: mjlab sensors added to the scene's (e.g. the wrist camera, `render_bench.camera_cfg`). `appearance`: the
     look randomized (`mjlab_env.env_cfg`; default: as the run's settings have it, else not). `view_noise`: the attack
-    starts' gripper moved at each reset (`mjlab_env.ViewNoise`'s params; the probe's data).
+    starts' gripper moved at each reset (`mjlab_env.ViewNoise`'s params; the probe's data). The lift target and the
+    squeeze as the run's settings have them (`lift_target`, `squeeze`); `episode_s`: the episodes' length (default the
+    run's, else `mjlab_env.EPISODE_S`; longer: the holds' test).
     """
     from mjlab.rl import RslRlVecEnvWrapper
 
@@ -237,6 +240,9 @@ def make_video_env(
         appearance=bool(settings.get("appearance", False)) if appearance is None else appearance,
         randomize=True,
         view_noise=view_noise,
+        lift_target=settings.get("lift_target"),
+        squeeze=bool(settings.get("squeeze", False)),
+        episode_s=float(episode_s or settings.get("episode_s") or me.EPISODE_S),
     )
     cfg.scene.sensors = (*cfg.scene.sensors, *sensors)
     env = me.make_env(cfg, device=device)
