@@ -1011,6 +1011,25 @@ reads the object, not to tune the fit).
    thickness 2; the moving: 16 mm, 4 / 0 / 4 (its real shape is not a box: IoU ~0.35, the fixed ~0.5). A first fit with
    the walls alike on every side put the moving jaw's block between the fingers. v224 and earlier were trained without
    them.
+   **Results (runs `20261128_173921`, A; `20261128_181112`, B and C; 2026-11-28; RTX 4090).** Each a 224 head on
+   ~49k frames recorded with the GPU's views (`ViewNoise`) and the jaw holders; A plain, B `--augment --camera-augment`,
+   C the same on renders with shadows. In simulation all alike (`iter3_separate` 5.8-6.2 / 14.5-15.3 mm). The centre's
+   median error from the truth as prior, the dev sessions (sheet / board), real against their mjlab twins:
+
+   | head | sheet: real / twin | board: real / twin |
+   | --- | --- | --- |
+   | v224 (the CPU view pool, no holders, 92k frames, no augmentation) | **9 / 3** | **15 / 4** |
+   | A | 18 / 4 | 26 / 5 |
+   | B (+ the augmentations) | 20 / 4 | 23 / 5 |
+   | C (+ the augmentations, shadows) | 15 / 6 | 23 / 7 |
+
+   **Worse than v224 on real frames, all three; not the holders in simulation** (v224 and A both 3-4 mm on twins drawn
+   with the holders as without). Left to tell apart: the views' making (the CPU pool's arm arriving and settling against
+   `ViewNoise`'s arm placed), the data's size (49k against 92k), and **the run's own variance** on real frames (A, B and
+   C spread 15-26 mm with the same numbers in simulation: v224 may be a good draw). Next on a pod, all 224: v224's recipe
+   again with another seed (the variance first: it decides how to read the rest), v224's recipe with the holders,
+   `ViewNoise` without them on 92k frames, `ViewNoise` with them on 92k. The augmentations did not help (B against A),
+   the shadows a little (C, the sheet). v224 stays the probe; the test sessions untouched.
 2. **The student: D0 and D1** (`student_distillation.md`): the online loop (environment, renders, DINO, the probe, the
    student, the teacher's labels) and the behavior-cloning baseline, in simulation. Not waiting on the look: the
    student reads the probe's estimate (filtered across frames) and proprioception, so every improvement to the probe
