@@ -34,8 +34,10 @@ def render_spot(
     device: str,
     size: tuple[int, int] = (224, 168),
 ) -> tuple[np.ndarray, np.ndarray, float]:
-    """The twins of one spot's frames (`looks` each): RGB (n * looks, H, W, 3), the actor's observation (n * looks, D:
-    the robot still at the frame's joints; a student's own readings), and the pinch frames' worst miss (m).
+    """The twins of one spot's frames (`looks` each): RGB, the actor's observation, the pinch frames' worst miss.
+
+    RGB (n * looks, H, W, 3); the observation (n * looks, D: the robot still at the frame's joints, a student's own
+    readings); the miss in m.
     """
     from lerobot.felix_jr.calibration.xle_robot_model import XleRobotModel
     from lerobot.felix_jr.harness import api
