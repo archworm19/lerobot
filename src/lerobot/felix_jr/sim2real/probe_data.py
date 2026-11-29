@@ -84,13 +84,16 @@ def record(
     appearance: bool = False,
     view_noise: dict[str, Any] | None = None,
     shadows: bool = False,
+    jaw_holders: bool = True,
 ) -> dict[str, Any]:
     """The dataset (the module docstring) written into `out`; returns its summary."""
     from mjlab.rl import MjlabOnPolicyRunner
 
+    from . import robot
     from .train import runner_cfg
 
     torch.manual_seed(seed)
+    robot.DRAW_JAW_HOLDERS = jaw_holders  # (before the scene is built)
     settings = json.loads((train_dir / "settings.json").read_text())
     sensor = camera_cfg(*size, data_types=("rgb", "segmentation"), shadows=shadows)
     env, wrapped = make_video_env(
@@ -198,6 +201,7 @@ def record(
         "actor_terms": {name: [sl.start, sl.stop] for name, sl in term_slices(env).items()},
         "action_std": policy_std(policy),
         "shadows": shadows,
+        "jaw_holders": jaw_holders,
         "every": every,
         "seconds": time.perf_counter() - started,
         "visible_share": float((arrays["visible"] > 0).mean()),
@@ -230,6 +234,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--appearance", action="store_true", help="the look randomized (`appearance`)")
     parser.add_argument("--shadows", action="store_true", help="the lights cast shadows in the frames")
+    parser.add_argument(
+        "--no-jaw-holders",
+        action="store_true",
+        help="the jaws' ends that hold the fingers not drawn (as before)",
+    )
     parser.add_argument(
         "--view-mean",
         type=float,
@@ -271,6 +280,7 @@ def main(argv: list[str] | None = None) -> None:
             "joint_std_deg": tuple(args.joint_noise_deg),
         },
         args.shadows,
+        not args.no_jaw_holders,
     )
     print(json.dumps(summary, indent=1))
 

@@ -258,3 +258,17 @@ def test_each_jaw_draws_the_end_that_holds_its_finger():
         # about the finger's base: the holder's centre within its length of the finger body's origin (the pivot)
         finger = d.xpos[m.body(robot.FINGER_BODIES[name]).id]
         assert np.linalg.norm(d.geom_xpos[g.id] - finger) < robot.JAW_HOLDER_MM[name] / 1000 + 0.02
+
+
+def test_the_jaw_holders_can_be_left_out_for_comparisons(monkeypatch):
+    pytest.importorskip("pinocchio")
+    pytest.importorskip("mujoco")
+    from lerobot.felix_jr.calibration.xle_robot_model import XleRobotModel
+    from lerobot.felix_jr.harness import api
+    from lerobot.felix_jr.sim2real import robot
+    from lerobot.felix_jr.sim2real.scene import build
+
+    monkeypatch.setattr(robot, "DRAW_JAW_HOLDERS", False)
+    m = build(XleRobotModel.load(api.MODEL), "right", ()).m
+    names = {m.geom(i).name for i in range(m.ngeom)}
+    assert not {f"{robot.FINGER_FIXED}_holder", f"{robot.FINGER_MOVING}_holder"} & names

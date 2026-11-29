@@ -186,6 +186,9 @@ JAW_HOLDER_MM = {"finger_fixed": 8.0, "finger_moving": 16.0}
 # real fingers' dark gripping edge counts as dark too): 2026-11-28
 JAW_HOLDER_WALL_MM = {"finger_fixed": (2.0, -6.0, 2.0, 2.0), "finger_moving": (4.0, 0.0, 4.0, 4.0)}
 JAW_HOLDER_RGBA = (0.06, 0.06, 0.06, 1.0)
+DRAW_JAW_HOLDERS = (
+    True  # (off: the scene as before 2026-11-28, for comparisons: `probe_data --no-jaw-holders`)
+)
 # the SO-101's meshes that hold its jaw tips, by body (the fixed jaw is part of the gripper's frame)
 JAW_MESHES = {"gripper": "wrist_roll_follower_so101_v1", "moving_jaw_so101_v1": "moving_jaw_so101_v1"}
 # its axes in the pinch frame, the design's (`merge_urdf.FINGER_AXES`)
@@ -378,7 +381,8 @@ def _add_fingers(
         body_pose = model.frame_pose(f"{arm}_{link}", q)
         body_from_finger = np.linalg.inv(body_pose) @ pinch @ placed
         _cut_jaw(spec, body, body_from_finger)
-        _jaw_holder(spec, body, body_from_finger, stl, name)
+        if DRAW_JAW_HOLDERS:
+            _jaw_holder(spec, body, body_from_finger, stl, name)
         # the finger on its own body, pivoting at its base about the hinge's axis (the STL's z) on a spring: the Fin Ray's
         # give (`FINGER_STIFFNESS_NM_PER_RAD`, `finger_model` "sprung"); its geoms in that body's frame, the STL's axes,
         # the pivot at its origin
