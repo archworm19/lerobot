@@ -59,6 +59,16 @@ the student's share of steps, the loss on the new states before training on them
 broke). First runs: from D1's student, beta 0.5 over 4 iterations against beta 0 throughout (~1 h a pod,
 `cloud/scratch/scripts/dagger_run.sh`).
 
+**The image student, built (2026-11-29):** `image_student`: no privileged inputs. It reads the wrist frame through
+frozen DINOv2-S (blocks 9-12's patch tokens, the probe's camera augmentations), the head camera's fit (simulated, carried
+with the jaws: real information on the robot) and the actor's 28 other columns (normalized by the teacher's statistics).
+The prior and the observations through an MLP (the context); 4 learned queries plus the context attend over the
+projected patches (256 wide, a learned position embedding); the teacher's widths (512-256-128, ELU) to the action; an
+auxiliary head to the cylinder (`probe_train.loss`, weight 0.5). Cloned on `probe_data`'s recordings (the teacher's
+action weighted by 1/std^2, as the slot student), from scratch. `probe_loop --student` drives with it (the
+`prior_only` inputs: the head's fit kept, the observation left as it is). Not yet: memory (D3), DAgger for it (a
+rolling buffer of frames: its inputs ~150 kB a step), the deformable sampling as its first layer.
+
 **Two students, in order (decided 2026-11-28):** first the teacher's own actor with its object columns (14 of its 42
 inputs: `object_in_root`, `object_in_pinch`, `object_size`) filled from the probe's estimate, started from the teacher's
 weights: cheap, interpretable (perception and action apart), the machinery's check. Then, the one expected to be better
