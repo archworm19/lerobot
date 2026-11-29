@@ -238,7 +238,7 @@ def test_the_xlerobot_fingers_are_the_default_and_their_tips_meet_on_the_pinch_p
         assert np.linalg.norm(_world_vertices(scene.m, scene.d, name) - pinch, axis=1).min() < 1e-6, name
 
 
-def test_each_jaw_draws_the_end_that_holds_its_finger():
+def test_each_jaw_draws_the_end_that_holds_its_finger(monkeypatch):
     """The jaws' ends that clamp the fingers' bases (`robot.JAW_HOLDER_MM`): black boxes on the jaws, drawn, never
     collided with (the grasps' contacts are the pads'), about each finger's base."""
     pytest.importorskip("pinocchio")
@@ -248,6 +248,7 @@ def test_each_jaw_draws_the_end_that_holds_its_finger():
     from lerobot.felix_jr.sim2real import robot
     from lerobot.felix_jr.sim2real.scene import build
 
+    monkeypatch.setattr(robot, "DRAW_JAW_HOLDERS", True)  # (off by default)
     scene = build(XleRobotModel.load(api.MODEL), "right", ())
     m, d = scene.m, scene.d
     for name, body in ((robot.FINGER_FIXED, "gripper"), (robot.FINGER_MOVING, "moving_jaw_so101_v1")):
@@ -260,7 +261,7 @@ def test_each_jaw_draws_the_end_that_holds_its_finger():
         assert np.linalg.norm(d.geom_xpos[g.id] - finger) < robot.JAW_HOLDER_MM[name] / 1000 + 0.02
 
 
-def test_the_jaw_holders_can_be_left_out_for_comparisons(monkeypatch):
+def test_the_jaw_holders_are_left_out_by_default():
     pytest.importorskip("pinocchio")
     pytest.importorskip("mujoco")
     from lerobot.felix_jr.calibration.xle_robot_model import XleRobotModel
@@ -268,7 +269,7 @@ def test_the_jaw_holders_can_be_left_out_for_comparisons(monkeypatch):
     from lerobot.felix_jr.sim2real import robot
     from lerobot.felix_jr.sim2real.scene import build
 
-    monkeypatch.setattr(robot, "DRAW_JAW_HOLDERS", False)
+    assert robot.DRAW_JAW_HOLDERS is False
     m = build(XleRobotModel.load(api.MODEL), "right", ()).m
     names = {m.geom(i).name for i in range(m.ngeom)}
     assert not {f"{robot.FINGER_FIXED}_holder", f"{robot.FINGER_MOVING}_holder"} & names

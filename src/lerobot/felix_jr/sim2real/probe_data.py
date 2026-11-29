@@ -84,7 +84,7 @@ def record(
     appearance: bool = False,
     view_noise: dict[str, Any] | None = None,
     shadows: bool = False,
-    jaw_holders: bool = True,
+    jaw_holders: bool = False,
 ) -> dict[str, Any]:
     """The dataset (the module docstring) written into `out`; returns its summary."""
     from mjlab.rl import MjlabOnPolicyRunner
@@ -235,9 +235,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--appearance", action="store_true", help="the look randomized (`appearance`)")
     parser.add_argument("--shadows", action="store_true", help="the lights cast shadows in the frames")
     parser.add_argument(
-        "--no-jaw-holders",
+        "--jaw-holders",
         action="store_true",
-        help="the jaws' ends that hold the fingers not drawn (as before)",
+        help="the jaws' ends that hold the fingers drawn (off by default: they hurt the probe on real frames)",
     )
     parser.add_argument(
         "--view-mean",
@@ -280,7 +280,7 @@ def main(argv: list[str] | None = None) -> None:
             "joint_std_deg": tuple(args.joint_noise_deg),
         },
         args.shadows,
-        not args.no_jaw_holders,
+        args.jaw_holders,
     )
     print(json.dumps(summary, indent=1))
 

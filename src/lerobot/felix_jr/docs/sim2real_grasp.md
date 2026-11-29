@@ -1039,6 +1039,17 @@ reads the object, not to tune the fit).
    again with another seed (the variance first: it decides how to read the rest), v224's recipe with the holders,
    `ViewNoise` without them on 92k frames, `ViewNoise` with them on 92k. The augmentations did not help (B against A),
    the shadows a little (C, the sheet). v224 stays the probe; the test sessions untouched.
+   **The regression's source (run `20261129_094820`, 2026-11-29): the jaw holders.** ~70k frames each with the GPU's
+   views, without and with the holders, two seeds each, no augmentation, 224 heads. The centre's median error from the
+   truth (real, sheet / board): v224 9 / 15 mm; no holders 12 / 18 and 16 / 23; holders 26 / 34 and 31 / 39 (twins all
+   3-4). The prior's use (the 3D centre closer than the prior, real, sheet / board): v224 82 / 69 %; no holders 77 /
+   66 and 62 / 46; **holders 38 / 22 and 25 / 10** (twins all 93-97). So: **the holders made the probe much worse on
+   real frames, both seeds, with no trace in simulation** (overshooting in depth, -25 to -38 mm): a cue the renders give
+   that the real holders (screws, the moving one not a box) do not; **off by default now** (`robot.DRAW_JAW_HOLDERS`;
+   `probe_data --jaw-holders`). The GPU's views without them are at v224's level within the seeds' spread, which is large
+   (15-20 points of "closer", ~5 mm of the median between two seeds of one recipe): **comparisons need two seeds or
+   more**. B and C (the augmentations, the shadows) were run with the holders: the augmentations are tested again
+   without them (two seeds).
 2. **The student: D0 and D1** (`student_distillation.md`): the online loop (environment, renders, DINO, the probe, the
    student, the teacher's labels) and the behavior-cloning baseline, in simulation. Not waiting on the look: the
    student reads the probe's estimate (filtered across frames) and proprioception, so every improvement to the probe

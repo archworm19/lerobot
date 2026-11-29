@@ -186,9 +186,9 @@ JAW_HOLDER_MM = {"finger_fixed": 8.0, "finger_moving": 16.0}
 # real fingers' dark gripping edge counts as dark too): 2026-11-28
 JAW_HOLDER_WALL_MM = {"finger_fixed": (2.0, -6.0, 2.0, 2.0), "finger_moving": (4.0, 0.0, 4.0, 4.0)}
 JAW_HOLDER_RGBA = (0.06, 0.06, 0.06, 1.0)
-DRAW_JAW_HOLDERS = (
-    True  # (off: the scene as before 2026-11-28, for comparisons: `probe_data --no-jaw-holders`)
-)
+# off by default: drawn, they made the probe worse on real frames (2026-11-29: 10-38 % of its corrections helped, against
+# 46-77 % without, two seeds each; the same in simulation): `probe_data --jaw-holders`
+DRAW_JAW_HOLDERS = False
 # the SO-101's meshes that hold its jaw tips, by body (the fixed jaw is part of the gripper's frame)
 JAW_MESHES = {"gripper": "wrist_roll_follower_so101_v1", "moving_jaw_so101_v1": "moving_jaw_so101_v1"}
 # its axes in the pinch frame, the design's (`merge_urdf.FINGER_AXES`)
