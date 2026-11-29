@@ -180,6 +180,23 @@ class StudentData:
         return {k: torch.from_numpy(np.ascontiguousarray(v)).to(device) for k, v in arrays.items()}
 
 
+def losses(
+    student: ImageStudent,
+    patches: torch.Tensor,
+    b: dict[str, torch.Tensor],
+    w: torch.Tensor,
+    aux: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """(the total loss, the weighted action error, the auxiliary's) of a batch `b`.
+
+    `b`: `proprio`, `prior`, `action`, `cylinder`, `visible`, for the frames that gave `patches`.
+    """
+    action, cyl = student(patches, b["proprio"], b["prior"])
+    act = ((action - b["action"]) ** 2 * w).sum(dim=1).mean()
+    side = cylinder_loss(cyl, b["cylinder"], b["visible"], student.cylinder_scale)
+    return act + aux * side, act, side
+
+
 def batch_loss(
     student: ImageStudent,
     patches: torch.Tensor,
@@ -189,10 +206,7 @@ def batch_loss(
     aux: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """(the total loss, the weighted action error, the auxiliary's) of a batch's frames `idx`."""
-    action, cyl = student(patches, t["proprio"][idx], t["prior"][idx])
-    act = ((action - t["action"][idx]) ** 2 * w).sum(dim=1).mean()
-    side = cylinder_loss(cyl, t["cylinder"][idx], t["visible"][idx], student.cylinder_scale)
-    return act + aux * side, act, side
+    return losses(student, patches, {k: v[idx] for k, v in t.items()}, w, aux)
 
 
 @torch.no_grad()
