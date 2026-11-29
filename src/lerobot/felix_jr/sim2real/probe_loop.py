@@ -23,7 +23,7 @@ according to the condition; everything else (physics, rewards, the success check
   not), its probe the student's own unless `--heads`/`--head` say otherwise.
 
 A prior head (`refine_heads`) starts from the head camera's fit, simulated: the truth plus `head_prior.HeadErrors`,
-drawn at each episode's reset and kept in the root frame. The frames are resized to the head's size (`--size`: what
+drawn at each episode's reset and kept in the root frame (held, it moves with the jaws). The frames are resized to the head's size (`--size`: what
 is rendered).
 
 The frame a step's estimate comes from is rendered at the end of the step before, after any reset: the same delay
@@ -160,6 +160,9 @@ class Inputs:
         # a prior head's prior: the head camera's fit, drawn at each episode's reset (the truth plus `HeadErrors`, as
         # in training), kept in the root frame (N, 8: centre, axis, radius, height)
         self.prior_root = torch.zeros(n, 8, device=dev)
+        # (held, it moves with the jaws: kept in the pinch frame of the grasp; `student_train.carried_priors`)
+        self.prior_jaws = torch.zeros(n, 6, device=dev)
+        self.prior_held = torch.zeros(n, dtype=torch.bool, device=dev)
         self.generator = np.random.default_rng(0)
         # `probe_mean`: the running mean of the estimates in the root frame while the object stands (N, 8; counts)
         self.total = torch.zeros(n, 8, device=dev)
@@ -267,9 +270,20 @@ class Inputs:
             self.prior_root[fresh] = torch.cat(
                 [centre, up, radius.clamp(min=0.004)[:, None], height.clamp(min=0.02)[:, None]], dim=1
             ).float()
+        self.prior_held &= ~fresh
+        holding = (task.held(self.env, self.cyl) > 0) & ~fresh
         r = self.prior_root
-        pinch = _to_pinch(pos, quat, r[:, :6])
-        return torch.cat([pinch, r[:, 6:8]], dim=1)
+        standing = _to_pinch(pos, quat, r[:, :6])
+        grasped = holding & ~self.prior_held
+        self.prior_jaws = torch.where(grasped[:, None], standing, self.prior_jaws)
+        released = ~holding & self.prior_held
+        if released.any():
+            back = _to_root(pos, quat, self.prior_jaws[:, :3], self.prior_jaws[:, 3:])
+            self.prior_root[:, :6] = torch.where(released[:, None], back, self.prior_root[:, :6])
+            standing = _to_pinch(pos, quat, self.prior_root[:, :6])
+        self.prior_held = holding
+        pinch = torch.where(holding[:, None], self.prior_jaws, standing)
+        return torch.cat([pinch, self.prior_root[:, 6:8]], dim=1)
 
 
 FILM_COLUMNS = 4

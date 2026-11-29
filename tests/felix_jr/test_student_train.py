@@ -71,3 +71,30 @@ def test_the_estimate_fills_the_object_s_columns_in_both_frames():
     assert np.allclose(x[:, 9:15], est[:, :6]) and np.allclose(x[:, 15:17], est[:, 6:8])
     assert np.allclose(x[:, 3:6], [0.0, 0.1, 0.0], atol=1e-6)  # (the pinch x is the root y: turned 90 deg)
     assert np.allclose(x[:, 6:9], [0.0, 0.0, 1.0], atol=1e-6)
+
+
+def test_carried_priors_move_with_the_jaws_while_held():
+    """Standing, the fit stays put in the base frame; held, it keeps its place in the jaws; let go, it stays there."""
+    from lerobot.felix_jr.sim2real.student_train import carried_priors
+
+    n = 4
+    pos = np.array([[0.0, 0, 0], [0.1, 0, 0], [0.1, 0, 0.2], [0.3, 0, 0.2]])
+    quat = np.tile([1.0, 0, 0, 0], (n, 1))
+    root = np.tile([0.5, 0, 0, 0, 0, 1, 0.02, 0.1], (n, 1))  # (the episode's fit, as `priors` would give it)
+    labels = {
+        "held": np.array([0, 1, 1, 0]),
+        "pinch_pos": pos,
+        "pinch_quat": quat,
+        "round": np.zeros(n),
+        "world": np.zeros(n),
+        "episode": np.zeros(n),
+        "step": np.arange(n),
+    }
+    pinch = root.copy()
+    pinch[:, :3] -= pos
+    out = carried_priors(root, pinch, labels)
+    np.testing.assert_allclose(out[0, :3], [0.5, 0, 0])  # standing: the base-frame fit
+    np.testing.assert_allclose(out[1, :3], [0.4, 0, 0])  # grasped: its place in the jaws then
+    np.testing.assert_allclose(out[2, :3], [0.4, 0, 0])  # lifted with them
+    np.testing.assert_allclose(out[3, :3], [0.2, 0, 0])  # let go at (0.5, 0, 0.2): it stays there
+    np.testing.assert_allclose(out[:, 6:], root[:, 6:])

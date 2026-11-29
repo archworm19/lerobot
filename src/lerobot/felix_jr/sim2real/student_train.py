@@ -70,7 +70,8 @@ def probe_estimates(
 ) -> tuple[np.ndarray, str]:
     """The probe's estimate on every frame of a `probe_data` folder: (N, 8: centre, axis, radius, height; pinch frame).
 
-    A prior head starts from the head camera's simulated fit (`head_prior`, one error an episode, `seed`'s draw).
+    A prior head starts from the head camera's simulated fit (`head_prior`, one error an episode, `seed`'s draw), carried
+    with the jaws while the object is held (`carried_priors`: as `probe_loop` gives it).
     Returns the estimates and the head's name.
     """
     from .head_prior import priors
@@ -94,6 +95,10 @@ def probe_estimates(
     uses_prior = spec.kind in PRIOR_KINDS
     table = data.prior_table(seed) if uses_prior else None
     mean_size = data.targets()[data.visible][:, 6:8].mean(axis=0)
+    all_priors = None
+    if table is not None:
+        root, pinch = priors(data.labels, np.arange(data.n), table, mean_size)
+        all_priors = carried_priors(root, pinch, data.labels)
     out = np.zeros((data.n, 8), np.float32)
     with torch.no_grad():
         for start in range(0, data.n, batch):
@@ -101,9 +106,8 @@ def probe_estimates(
             rgb = resized(torch.from_numpy(np.ascontiguousarray(data.frames[idx])).to(device), spec.size)
             feats = features(dino, rgb, spec.blocks)
             prior = prior_z = None
-            if table is not None:
-                _, pinch = priors(data.labels, idx, table, mean_size)
-                prior = torch.from_numpy(pinch.astype(np.float32)).to(device)
+            if all_priors is not None:
+                prior = torch.from_numpy(all_priors[idx].astype(np.float32)).to(device)
                 prior_z = standardize(prior, scale)
             d = decode(run_head(net, spec, feats, prior_z, prior), scale)
             out[idx] = torch.cat([d["center"], d["axis"], d["size"]], dim=1).float().cpu().numpy()
@@ -119,6 +123,40 @@ def runs(labels: dict[str, np.ndarray]) -> list[np.ndarray]:
         idx = np.flatnonzero(which == k)
         out.append(idx[np.argsort(labels["step"][idx], kind="stable")])
     return out
+
+
+def carried_priors(root: np.ndarray, pinch: np.ndarray, labels: dict[str, np.ndarray]) -> np.ndarray:
+    """The head camera's fit as the robot has it, in each frame's pinch frame (N, 8).
+
+    `head_prior.priors` follows the object (the truth plus the episode's error): lifted, the head's one fit would not.
+    Here a run's fit is the episode's draw in the base frame while the object stands, and from a grasp on it moves with
+    the jaws (kept in the pinch frame of the run's first held frame); let go, it stays where it was, in the base frame.
+    """
+    out = pinch.copy()
+    held = labels["held"].astype(bool)
+    pos, quat = labels["pinch_pos"], labels["pinch_quat"]
+    for idx in runs(labels):
+        here = root[idx[0]].copy()  # (the fit in the base frame, while standing)
+        jaws: np.ndarray | None = None  # (in the jaws' frame, while held)
+        last = idx[0]  # (the last held frame: where the jaws let go)
+        for i in idx:
+            if held[i]:
+                if jaws is None:
+                    jaws = to_pinch_one(here, pos[i], quat[i])
+                out[i], last = jaws, i
+            else:
+                if jaws is not None:
+                    here = to_root(jaws[None], pos[last : last + 1], quat[last : last + 1])[0]
+                    jaws = None
+                out[i] = to_pinch_one(here, pos[i], quat[i])
+    return out
+
+
+def to_pinch_one(root: np.ndarray, pos: np.ndarray, quat: np.ndarray) -> np.ndarray:
+    """One cylinder (8,) from the base frame into the pinch frame at `pos`, `quat`."""
+    from .head_prior import to_pinch
+
+    return to_pinch(root[None], pos[None], quat[None])[0]
 
 
 def to_root(pinch: np.ndarray, pos: np.ndarray, quat: np.ndarray) -> np.ndarray:
