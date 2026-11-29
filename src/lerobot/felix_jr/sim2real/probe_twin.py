@@ -12,8 +12,8 @@ calibrated model: within a fraction of a millimeter).
       [--device cuda:0]
 
 Writes `<out>/twins.npz`: `rgb` (N, H, W, 3; `--size`, default 224 x 168: a larger head's frames resized down for the
-smaller), and per twin its session, spot, frame (`frames_of`'s order) and
-look. `probe_session --evaluate`'s heads then read it with the real frames (`twin_scores`).
+smaller), `obs` (N, D: the actor's observation there, the robot still: an image student's own readings), and per twin
+its session, spot, frame (`frames_of`'s order) and look. `probe_session --evaluate`'s heads then read it with the real frames (`twin_scores`).
 """
 
 import argparse
@@ -33,8 +33,10 @@ def render_spot(
     looks: int,
     device: str,
     size: tuple[int, int] = (224, 168),
-) -> tuple[np.ndarray, float]:
-    """The twins of one spot's frames (`looks` each): RGB (n * looks, H, W, 3), and the pinch frames' worst miss (m)."""
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """The twins of one spot's frames (`looks` each): RGB (n * looks, H, W, 3), the actor's observation (n * looks, D:
+    the robot still at the frame's joints; a student's own readings), and the pinch frames' worst miss (m).
+    """
     from lerobot.felix_jr.calibration.xle_robot_model import XleRobotModel
     from lerobot.felix_jr.harness import api
     from lerobot.felix_jr.harness.primitives import ObjectRecord
@@ -69,24 +71,26 @@ def render_spot(
     env.scene.update(0.0)
     env.sim.sense()
     rgb = env.scene.sensors[SENSOR].data.rgb.cpu().numpy().copy()
+    obs = env.observation_manager.compute()["actor"].float().cpu().numpy().copy()
     pos, _ = task.pinch_pose(env)
     real = np.repeat(np.array([f.view.root_from_pinch[:3, 3] for f in mine]), looks, axis=0)
     miss = float(np.abs(pos.cpu().numpy() - real).max())
     env.close()
-    return rgb, miss
+    return rgb, obs, miss
 
 
 def render(names: list[str], looks: int, device: str, size: tuple[int, int] = (224, 168)) -> dict[str, Any]:
     """Every session's twins (the module docstring)."""
-    out: dict[str, list[Any]] = {"rgb": [], "session": [], "spot": [], "frame": [], "look": []}
+    out: dict[str, list[Any]] = {"rgb": [], "obs": [], "session": [], "spot": [], "frame": [], "look": []}
     misses = []
     for name in names:
         records = ps.load(name)
         frames, _ = ps.frames_of(records)
         for spot in sorted({f.spot for f in frames}):
-            rgb, miss = render_spot(records, frames, spot, looks, device, size)
+            rgb, obs, miss = render_spot(records, frames, spot, looks, device, size)
             index = [k for k, f in enumerate(frames) if f.spot == spot]
             out["rgb"].append(rgb)
+            out["obs"].append(obs)
             out["session"] += [name] * len(rgb)
             out["spot"] += [spot] * len(rgb)
             out["frame"] += [k for k in index for _ in range(looks)]
@@ -97,7 +101,8 @@ def render(names: list[str], looks: int, device: str, size: tuple[int, int] = (2
             )
     return {
         "rgb": np.concatenate(out["rgb"]),
-        **{k: np.array(v) for k, v in out.items() if k != "rgb"},
+        "obs": np.concatenate(out["obs"]),
+        **{k: np.array(v) for k, v in out.items() if k not in ("rgb", "obs")},
         "pinch_miss_m": np.array(misses),
     }
 

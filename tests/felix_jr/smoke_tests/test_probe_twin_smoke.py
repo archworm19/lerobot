@@ -4,6 +4,7 @@ A spot of synthetic frames of the target sheet (`test_probe_session`'s), the arm
 twins rendered (one a look), the simulator's pinch frame at the real one's (the same model and joints).
 """
 
+import numpy as np
 import pytest
 
 pytest.importorskip("mjlab")
@@ -39,6 +40,8 @@ def test_the_twins_are_rendered_at_the_frames_joints():
     record.labels, record.views = ["v01", "v02"], views
     frames, missed = ps.frames_of([record])
     assert len(frames) == 2 and missed == 0
-    rgb, miss = pt.render_spot([record], frames, 0, looks=2, device="cpu")
+    rgb, obs, miss = pt.render_spot([record], frames, 0, looks=2, device="cpu")
     assert rgb.shape == (4, 168, 224, 3) and rgb.std() > 5  # (a picture, not a blank)
+    # (the actor's observation: the robot still at the frame's joints, each look's the same but for its noise)
+    assert obs.shape[0] == 4 and np.isfinite(obs).all() and np.allclose(obs[0, :5], obs[1, :5], atol=0.01)
     assert miss < 1e-4  # (the simulator's pinch frame at the frame's joints: the same model)
