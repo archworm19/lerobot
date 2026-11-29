@@ -101,6 +101,27 @@ lifted 36.4. Its broken holds tip (71 %), as the slot student's before DAgger. R
 the slot student's (better offline, worse in the loop), and the far starts the worst (the object small; no memory
 where the slot student had the running mean). Next: more rounds (data's effect), then DAgger for it.
 
+**Data, then DAgger for the image student (runs `20261129_131803`, `20261129_132201`, 2026-11-29):** three rounds
+(362,496 frames; recording ~2 minutes), 15 epochs (~100 s each): held-out action error 0.188 (one round 0.274), the
+auxiliary cylinder 4.7 mm (6.3), still falling; in the loop **55.1 %** held at the end (one round 34.3 %; attack starts
+48.0 %, 16.3), level with the slot student's D1 (52-54 %) with no privileged input and no probe. Then `image_dagger`
+from it (beta 0; every 3rd step kept, a 120k-frame ring; 1000 batches of 256 an iteration, a quarter from the
+three-round recording; ~3.7 minutes an iteration):
+
+| iteration | 0 | 2 | 4 | 6 | 8 | 10 |
+| --- | --- | --- | --- | --- | --- | --- |
+| held at the end | 57.8 | 54.5 | 71.0 | 72.6 | 75.5 | **75.9** |
+| held then lost | 27.5 | 31.5 | 20.4 | 19.8 | 18.1 | 15.1 |
+| never held | 14.6 | 14.0 | 8.6 | 7.6 | 6.4 | 9.0 |
+| its loss on the new states | | 13.7 | 7.7 | 7.4 | 3.0 | 3.2 |
+
+- Slower than the slot student's DAgger (81.7 % by iteration 4, 87.1 % at 20): its loss on its own states rose for the
+  first iterations (10.9, 13.7: the ring holds about one iteration, new states each time) before falling.
+- The grasps came first (never held 14.6 -> 6-9 %; attack starts 52 -> 72 %); the holds are what is left (held then
+  lost 15 %, the slot student's after DAgger 10 %), of them tipped 59 %, a finger off 40 %.
+- Its loss on its own states (~3) still twice the slot student's at the end (1.6): continued 10 more iterations
+  (`20261129_144535`, from its student: the ring and the optimizer start afresh).
+
 **Two students, in order (decided 2026-11-28):** first the teacher's own actor with its object columns (14 of its 42
 inputs: `object_in_root`, `object_in_pinch`, `object_size`) filled from the probe's estimate, started from the teacher's
 weights: cheap, interpretable (perception and action apart), the machinery's check. Then, the one expected to be better
