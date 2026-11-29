@@ -59,6 +59,28 @@ the student's share of steps, the loss on the new states before training on them
 broke). First runs: from D1's student, beta 0.5 over 4 iterations against beta 0 throughout (~1 h a pod,
 `cloud/scratch/scripts/dagger_run.sh`).
 
+**D2's result (run `20261129_120349`, 2026-11-29):** from D1's student (52-54 % held at the end), 1024 worlds an
+iteration, on `multi2_train`, scored alone on `multi2_test` (1024 worlds, an episode each; two scorings of the same
+student differ by ~1 point):
+
+| iteration | 0 | 2 | 4 | 6 | 8 | 10 | 12 | 20 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| beta 0.5 falling to 0 over 4: held at the end | 53.6 | 78.2 | 81.7 | 85.3 | 84.9 | 84.3 | 86.7 | **87.1** |
+| its loss on the new states (before training) | | 3.43 | 2.43 | 2.41 | 2.22 | 1.89 | 1.81 | 1.64 |
+| beta 0 (the student drives from the start) | 52.4 | 77.2 | 82.7 | 85.5 | 85.4 | 85.1 | 86.4 | (stopped) |
+| its loss on the new states | | 5.23 | 2.91 | 2.35 | 1.83 | 1.92 | 2.02 | |
+
+- **DAgger closes ~90 % of the gap:** 53.6 % to 87.1 %, the teacher with the truth 90.7 %, with the probe's running mean
+  62.4 %: the student given the same estimate does far better than the teacher given it. Most of it in the first 6
+  iterations (~10 minutes); after, its loss on its own states still falls while held at the end creeps (85-87 %).
+- **What it fixed: the tipped holds.** Held then lost 38.6 % -> 10.4 % of episodes, never held 7.8 -> 2.4 %. Of the
+  broken holds, tipped past the held limit 77 % -> 42 % (29.7 % of episodes -> 4.4 %: the teacher straightening a
+  bottle its estimate says leans, `sim2real_grasp.md`, "The closed-loop test"); a finger off now the larger share
+  (8.5 -> 5.9 % of episodes). By start pool at iteration 20: attack 85.6, at object 94.2, in jaws 82.6, lifted 86.1.
+- **The teacher's early share buys nothing from a warm start:** with beta 0 the first iteration's new states are twice
+  as far from what it knew (loss 9.77 against 4.57), and by iteration 4 it is level. Later runs: beta 0.
+- Not run: seeds; more worlds an iteration; the remaining gap's cause (the information gap, D4, or memory, D3).
+
 **The image student, built (2026-11-29):** `image_student`: no privileged inputs. It reads the wrist frame through
 frozen DINOv2-S (blocks 9-12's patch tokens, the probe's camera augmentations), the head camera's fit (simulated, carried
 with the jaws: real information on the robot) and the actor's 28 other columns (normalized by the teacher's statistics).
