@@ -159,6 +159,9 @@ class Inputs:
             self.noise = self.sigma * torch.randn(n, 8, device=dev)
         self.last: dict[str, torch.Tensor] | None = None  # the probe's raw estimate this step
         self.prior_now: torch.Tensor | None = None  # (`prior_only`: this step's prior, the image student's)
+        # (the image student's auxiliary cylinder, the step before's: what it sees, filmed in red; it acts on its
+        # features, not on this)
+        self.seen: dict[str, torch.Tensor] | None = None
         # a prior head's prior: the head camera's fit, drawn at each episode's reset (the truth plus `HeadErrors`, as
         # in training), kept in the root frame (N, 8: centre, axis, radius, height)
         self.prior_root = torch.zeros(n, 8, device=dev)
@@ -442,7 +445,7 @@ def run(
         for step in range(steps or int(env.max_episode_length)):
             new = inputs(fresh)
             if film is not None:
-                film.frame(step, which, new, film_ended)
+                film.frame(step, which, new if new is not None else inputs.seen, film_ended)
             if new is not None:
                 actor = obs["actor"].clone()
                 for name, value in new.items():
@@ -587,6 +590,7 @@ def _student_policy(student: Any) -> Any:
 def _image_student_policy(student: Any, info: dict[str, Any], env: Any, inputs: Inputs, dino: Any) -> Any:
     """The image student as the loop's policy: the wrist frame, the actor's own columns and the head's fit."""
     from .image_student import patches_of
+    from .probe_train import decode
 
     cols = torch.as_tensor(info["columns"], device=env.device)
     size, blocks = tuple(info["size"]), tuple(info["blocks"])
@@ -595,9 +599,14 @@ def _image_student_policy(student: Any, info: dict[str, Any], env: Any, inputs: 
         assert inputs.prior_now is not None
         with torch.no_grad():
             rgb = resized(env.scene.sensors[SENSOR].data.rgb, size)
-            action, _ = student(
+            action, aux = student(
                 patches_of(dino, rgb, blocks), obs["actor"].float()[:, cols], inputs.prior_now
             )
+            d = decode(aux, student.cylinder_scale)
+            inputs.seen = {
+                "object_in_pinch": torch.cat([d["center"], d["axis"]], dim=1),
+                "object_size": d["size"],
+            }
             return action
 
     return act
