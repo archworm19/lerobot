@@ -1050,6 +1050,13 @@ reads the object, not to tune the fit).
    (15-20 points of "closer", ~5 mm of the median between two seeds of one recipe): **comparisons need two seeds or
    more**. B and C (the augmentations, the shadows) were run with the holders: the augmentations are tested again
    without them (two seeds).
+
+   **The augmentations without the holders (run `20261129_103219`, 2026-11-29):** the same no-holder recording, two
+   seeds, `--augment --camera-augment`. Seed for seed against the plain heads (real, sheet / board): the median error 12 /
+   18 -> **10 / 12** mm and 16 / 23 -> 15 / 20; the 3D centre closer than the prior 77 / 66 -> **84 / 72** % and 62 / 46 ->
+   74 / 56 (twins 4-5 mm, 94-97 %, alike). **They help, both seeds** (+7-12 points, -1-6 mm): on. The augmented seed 0
+   is the best head so far (v224's on the sheet, better on the board), though the seeds' spread is as large as the
+   gain. Not yet without the holders: the shadows (two seeds).
 2. **The student: D0 and D1** (`student_distillation.md`): the online loop (environment, renders, DINO, the probe, the
    student, the teacher's labels) and the behavior-cloning baseline, in simulation. Not waiting on the look: the
    student reads the probe's estimate (filtered across frames) and proprioception, so every improvement to the probe
