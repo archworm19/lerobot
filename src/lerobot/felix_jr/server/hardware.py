@@ -89,6 +89,12 @@ class Hardware(Protocol):
         `after` as for `capture`. Raises if the arm has no wrist camera.
         """
 
+    def latest_wrist(self, arm: str) -> tuple[np.ndarray, float]:
+        """`arm`'s wrist camera's newest frame (RGB) and its arrival time, without reading the joints.
+
+        A policy's step reads them itself (`MotionController.policy_step`).
+        """
+
     def close(self) -> None:
         """Release the camera and the serial ports."""
 
@@ -277,6 +283,26 @@ class FakeArms:
         finally:
             self._active = None
 
+    def step(self, arm_id: str, goals: dict[str, float]) -> dict[str, Any]:
+        """See `ArmBackend.step`, simulated: the joints reach their goals at once.
+
+        The gripper stalls on `object_pos` (closing past it) and presses `GRIP_LOAD_PER_UNIT` % a unit short of its
+        goal; past `overload_above` it trips and is relieved as `RealArms.step` does.
+        """
+        self._use_bus()
+        self.pos[arm_id].update(goals)
+        load = dict.fromkeys(self.HOME, 0.0)
+        overload = False
+        stop = self.object_pos.get(arm_id)
+        target = goals.get("gripper.pos", self.pos[arm_id]["gripper.pos"])
+        if stop is not None and target < stop:
+            self.pos[arm_id]["gripper.pos"] = stop
+            load["gripper.pos"] = self.GRIP_LOAD_PER_UNIT * (stop - target)
+            if self.overload_above is not None and load["gripper.pos"] > self.overload_above:
+                overload = True
+                self.pos[arm_id]["gripper.pos"] = stop + RELIEVE_UNITS
+        return {"pos": dict(self.pos[arm_id]), "load_pct": load, "overload": overload}
+
     def has_base(self) -> bool:
         """See `ArmBackend.has_base`."""
         return True
@@ -430,6 +456,37 @@ class RealArms:
             time.sleep(max(0.0, period - (time.monotonic() - t0 - t)))
         return samples
 
+    def step(self, arm_id: str, goals: dict[str, float]) -> dict[str, Any]:
+        """See `ArmBackend.step`: one sync write of the goals, then the positions and loads read.
+
+        A sync read each; past an overload flag (which makes `bus.sync_read` raise), joint by joint with
+        `_tolerant_read`.
+        """
+        from lerobot.felix_jr.home import update_goal
+
+        bus = self.robots[arm_id].bus
+        bus.sync_write("Goal_Position", {k.removesuffix(".pos"): float(v) for k, v in goals.items()})
+        update_goal(arm_id, dict(goals))  # (a later move starts from these goals)
+        overload = False
+        try:
+            pos = {f"{m}.pos": float(v) for m, v in bus.sync_read("Present_Position").items()}
+            raw = bus.sync_read("Present_Load", normalize=False)
+            load = {f"{m}.pos": float(v) / 10.0 for m, v in raw.items()}
+        except Exception:  # (a flagged reply: read each joint past its flag)
+            pos, load = {}, {}
+            for m in bus.motors:
+                p, e1 = _tolerant_read(bus, "Present_Position", m)
+                q, e2 = _tolerant_read(bus, "Present_Load", m, normalize=False)
+                pos[f"{m}.pos"], load[f"{m}.pos"] = float(p), float(q) / 10.0
+                overload |= any("Overload" in bus.packet_handler.getRxPacketError(e) for e in (e1, e2) if e)
+        if overload and "gripper.pos" in pos:
+            relieve = float(min(100.0, pos["gripper.pos"] + RELIEVE_UNITS))
+            _tolerant_write(bus, "Goal_Position", "gripper", relieve)
+            update_goal(arm_id, {"gripper.pos": relieve})
+            log.warning("%s overloaded in a policy step (gripper.pos %.1f): opened to %.1f", arm_id,
+                        pos["gripper.pos"], relieve)  # fmt: skip
+        return {"pos": pos, "load_pct": load, "overload": overload}
+
     def _base_robot(self):
         return next((r for r in self.robots.values() if getattr(r, "with_base", False)), None)
 
@@ -546,6 +603,11 @@ class FakeHardware:
             color = np.zeros((self.HEIGHT, self.WIDTH, 3), dtype=np.uint8)
             color[..., 2] = np.linspace(0, 255, self.WIDTH, dtype=np.uint8)[None, :]
         return WristSnapshot(arm, color, state, time.time())
+
+    def latest_wrist(self, arm: str) -> tuple[np.ndarray, float]:
+        """See `Hardware.latest_wrist`."""
+        snap = self.wrist_capture(arm)
+        return snap.color, snap.timestamp
 
     def close(self) -> None:
         """Stop any motion and go to rest (there is nothing else to release)."""
@@ -859,6 +921,12 @@ class RealHardware:
             raise RuntimeError(f"no {arm} wrist camera: start the server with --{arm}-wrist-camera")
         color, timestamp = self.wrist_cameras[arm].get(after=after)
         return WristSnapshot(arm, color, self.state(), timestamp)
+
+    def latest_wrist(self, arm: str) -> tuple[np.ndarray, float]:
+        """See `Hardware.latest_wrist`."""
+        if arm not in self.wrist_cameras:
+            raise RuntimeError(f"no {arm} wrist camera: start the server with --{arm}-wrist-camera")
+        return self.wrist_cameras[arm].get()
 
     def close(self) -> None:
         """Go to rest, stop the camera and disconnect the arms; safe to call twice."""

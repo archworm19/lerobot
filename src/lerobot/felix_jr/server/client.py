@@ -105,6 +105,26 @@ class WristCapture:
     timestamp: float  # server clock
 
 
+@dataclass
+class PolicyStep:
+    """A policy step's reply (`FelixClient.policy_step`).
+
+    `pos`, `load_pct`: every joint's reading (`gripper.pos` 0-100, the others deg; the load in % of the servo's
+    maximum, signed by direction), `overload` (the gripper's protection tripped: it was opened a little), `sent` (the
+    goals written, each within its cap of the last reading) and `clamped` (the joints whose goal was moved), `read_at`
+    (server time); `frame` (RGB, the wrist camera's newest; None if not asked for) and `frame_at` (its arrival).
+    """
+
+    pos: dict[str, float]
+    load_pct: dict[str, float]
+    overload: bool
+    sent: dict[str, float]
+    clamped: list[str]
+    read_at: float
+    frame: Any = None
+    frame_at: float | None = None
+
+
 class FelixClient:
     """A blocking connection to one robot server. Not thread-safe: use one client per thread."""
 
@@ -200,6 +220,36 @@ class FelixClient:
         """
         result, frames, meta = self._call("wrist_capture", arm=arm, color_format=color_format, after=after)
         return WristCapture(result["arm"], decode_image(frames[0]), result["state"], result["timestamp"])
+
+    def policy_step(
+        self,
+        arm: str,
+        targets: dict[str, float],
+        arm_cap_deg: float | None = None,
+        gripper_cap_units: float | None = None,
+        frame: bool = True,
+        jpeg_quality: int = 90,
+    ) -> PolicyStep:
+        """A policy's step on `arm` ("left" or "right"): the goals written, the joints read, the wrist's newest frame.
+
+        See the server's `policy_step` (`MotionController.policy_step`); the caps default to the server's.
+        """
+        caps = {
+            k: v
+            for k, v in (("arm_cap_deg", arm_cap_deg), ("gripper_cap_units", gripper_cap_units))
+            if v is not None
+        }
+        result, frames, _ = self._call(
+            "policy_step", arm=arm, targets=targets, frame=frame, jpeg_quality=jpeg_quality, **caps
+        )
+        return PolicyStep(
+            result["pos"], result["load_pct"], bool(result["overload"]), result["sent"], list(result["clamped"]),
+            float(result["read_at"]), decode_image(frames[0]) if frames else None, result.get("frame_at"),
+        )  # fmt: skip
+
+    def policy_end(self, arm: str | None = None) -> None:
+        """A policy's steps over: the server's next first step reads the joints first."""
+        self._call("policy_end", arm=arm)
 
     def head_state(self) -> dict[str, dict[str, Any]]:
         """Per head servo: `ticks` now, `sign`, and the recorded `limit_pos`, `limit_neg`, `home`."""

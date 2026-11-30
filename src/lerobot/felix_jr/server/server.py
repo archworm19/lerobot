@@ -25,6 +25,10 @@ Commands (see `protocol.py` for the message format):
 - `stop`: abort the running motion; the arms hold where they are.
 - `get_homes`: the recorded home pose of every arm.
 - `heartbeat`, `session_open` (`on_disconnect`: "home" | "hold"), `session_close`: see `motion.py`.
+- `policy_step` (`arm`, `targets`: `{"shoulder_pan.pos": deg, ..., "gripper.pos": 0-100}`, optional `arm_cap_deg`,
+  `gripper_cap_units`, `frame`, `jpeg_quality`): a policy's step: the goals, each within its cap of the joint's last
+  reading, written to the arm's servos and the joints read at once (positions, loads, an overload flag), with the
+  wrist camera's newest frame. Not while a motion runs. `policy_end`: the steps over (the next reads first).
 
 Motions run on a worker thread (`motion.MotionController`), so `stop`, `motion_status`, `get_state` and `capture`
 are answered while the arms move. Only one motion runs at a time (others get `MotionBusyError`). The server goes to
@@ -42,7 +46,12 @@ from typing import Any
 import zmq
 
 from lerobot.felix_jr.server.hardware import DEFAULT_LIBREALSENSE_BUILD, FakeHardware, Hardware
-from lerobot.felix_jr.server.motion import DEFAULT_SESSION_TIMEOUT_S, DEFAULT_WATCHDOG_S
+from lerobot.felix_jr.server.motion import (
+    DEFAULT_SESSION_TIMEOUT_S,
+    DEFAULT_WATCHDOG_S,
+    POLICY_ARM_CAP_DEG,
+    POLICY_GRIPPER_CAP_UNITS,
+)
 from lerobot.felix_jr.server.protocol import DEFAULT_PORT, PROTOCOL_VERSION, encode_image, pack, unpack
 
 log = logging.getLogger("felix_server")
@@ -117,7 +126,10 @@ class RobotServer:
             reply = {"id": req_id, "ok": True, "result": result}
             if frames:
                 reply["frames"] = [{k: v for k, v in f.items() if k != "data"} for f in frames]
-            log.info("%s ok in %.0f ms", cmd, 1000 * (time.perf_counter() - started))
+            # (a policy's steps come ~30 a second: logged only when debugging)
+            (log.debug if cmd == "policy_step" else log.info)(
+                "%s ok in %.0f ms", cmd, 1000 * (time.perf_counter() - started)
+            )
             return reply, [f["data"] for f in frames]
         except Exception as e:
             log.exception("%s failed", cmd)
@@ -219,6 +231,33 @@ class RobotServer:
     ) -> tuple[dict[str, Any], list[dict]]:
         """Start a gripper close (or open) that samples the servo; see `MotionController.grip`."""
         return self.hardware.motion.grip(arm, target, seconds, period), []
+
+    def cmd_policy_step(
+        self,
+        arm: str,
+        targets: dict[str, float],
+        arm_cap_deg: float = POLICY_ARM_CAP_DEG,
+        gripper_cap_units: float = POLICY_GRIPPER_CAP_UNITS,
+        frame: bool = True,
+        jpeg_quality: int = 90,
+    ) -> tuple[dict[str, Any], list[dict]]:
+        """A policy's step on `arm` ("left" or "right"): see `MotionController.policy_step`.
+
+        With `frame`, the wrist camera's newest frame (JPEG) and its time (`frame_at`).
+        """
+        reply = self.hardware.motion.policy_step(f"{arm}_arm", targets, arm_cap_deg, gripper_cap_units)
+        frames: list[dict] = []
+        if frame:
+            color, reply["frame_at"] = self.hardware.latest_wrist(arm)
+            frames.append(
+                {"name": "wrist", "format": "jpeg", "data": encode_image(color, "jpeg", jpeg_quality)}
+            )
+        return reply, frames
+
+    def cmd_policy_end(self, arm: str | None = None) -> tuple[dict[str, Any], list[dict]]:
+        """A policy's steps over (`MotionController.end_policy`): the next first step reads the joints first."""
+        self.hardware.motion.end_policy(None if arm is None else f"{arm}_arm")
+        return {}, []
 
     def cmd_arm_calibration(self) -> tuple[dict[str, Any], list[dict]]:
         """Each arm's LeRobot motor calibration (ranges in raw ticks)."""

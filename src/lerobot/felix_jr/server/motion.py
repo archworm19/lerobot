@@ -34,6 +34,11 @@ log = logging.getLogger("felix_motion")
 
 ARM_JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")
 MAX_BODY_DEG = 200.0  # sanity bound on a commanded joint position; the calibrated ranges are the real limits
+# a policy step's goals at most this far from the joint's last reading (`policy_step`): the students' own action caps
+# (`sim2real.mjlab_task`: 5 deg an arm joint), the gripper's where its servo holds a grip (10 units past contact held
+# 30 s on the robot, 15 tripped its protection: `docs/tuning_notes.md` 3.10)
+POLICY_ARM_CAP_DEG = 5.0
+POLICY_GRIPPER_CAP_UNITS = 10.0
 MAX_BASE_SECONDS = (
     5.0  # a wheel command is always time-bounded: a lost client cannot leave the wheels spinning
 )
@@ -119,6 +124,14 @@ class ArmBackend(Protocol):
         either way.
         """
 
+    def step(self, arm_id: str, goals: dict[str, float]) -> dict[str, Any]:
+        """Write `goals` to `arm_id`'s servos together, then read every joint.
+
+        `goals`: `{"shoulder_pan.pos": deg, ..., "gripper.pos": 0-100}`. Returns `{"pos": {joint: value}, "load_pct":
+        {joint: Present_Load in % of the maximum, signed by direction}, "overload": bool}`. An overloaded gripper (its protection tripped) is opened `RELIEVE_UNITS` from
+        where it is, as `grip` does. One policy step (`MotionController.policy_step`); the servos hold the goals after.
+        """
+
     def has_base(self) -> bool:
         """True if wheel servos are connected."""
 
@@ -192,6 +205,7 @@ class MotionController:
         self._session_home = False
         self._closing = threading.Event()
         self._watch_period_s = watch_period_s
+        self._policy_last: dict[str, dict[str, float]] = {}  # each arm's last reading in a policy's steps
         self._watcher = threading.Thread(target=self._watch, daemon=True, name="motion-watchdog")
         self._watcher.start()
 
@@ -295,6 +309,50 @@ class MotionController:
         finally:
             self._bus_lock.release()
 
+    # ---- a policy's steps -----------------------------------------------------------------------------
+    def policy_step(
+        self,
+        arm_id: str,
+        targets: dict[str, float],
+        arm_cap_deg: float = POLICY_ARM_CAP_DEG,
+        gripper_cap_units: float = POLICY_GRIPPER_CAP_UNITS,
+    ) -> dict[str, Any]:
+        """One step of a policy driving `arm_id`: its joint goals written and the joints read, at once.
+
+        Each goal kept within `arm_cap_deg` (the gripper: `gripper_cap_units`) of the joint's last reading and within
+        the joints' ranges (`validate_targets`' bounds); the first step reads the joints first. Not while a motion runs
+        (`MotionBusyError`). Returns the backend's reading (`ArmBackend.step`) with `sent` (the goals written),
+        `clamped` (the joints whose goal was moved) and `read_at` (server time). Between steps the servos hold the last
+        goals: a client that stops sending leaves the arm where it was going.
+        """
+        if arm_id not in self.arms.arm_ids():
+            raise ValueError(f"unknown arm {arm_id!r}; have {self.arms.arm_ids()}")
+        clean = validate_targets({arm_id: targets}, self.arms.arm_ids())[arm_id]
+        with self.exclusive():
+            last = self._policy_last.get(arm_id)
+            if last is None:
+                last = self.arms.observe()[arm_id]
+            sent, clamped = {}, []
+            for key, value in clean.items():
+                cap = gripper_cap_units if key == "gripper.pos" else arm_cap_deg
+                low, high = last[key] - cap, last[key] + cap
+                if key == "gripper.pos":
+                    low, high = max(low, 0.0), min(high, 100.0)
+                goal = min(max(value, low), high)
+                if goal != value:
+                    clamped.append(key)
+                sent[key] = goal
+            reading = self.arms.step(arm_id, sent)
+            self._policy_last[arm_id] = dict(reading["pos"])
+        return {**reading, "sent": sent, "clamped": clamped, "read_at": time.time()}
+
+    def end_policy(self, arm_id: str | None = None) -> None:
+        """Forget the last reading `policy_step` clamps against (the next step reads the joints first)."""
+        if arm_id is None:
+            self._policy_last.clear()
+        else:
+            self._policy_last.pop(arm_id, None)
+
     # ---- starting and stopping motions ------------------------------------------------------------------
 
     def stop(self, reason: str = "client stop") -> dict[str, Any]:
@@ -311,6 +369,7 @@ class MotionController:
     ) -> dict[str, Any]:
         if not self._bus_lock.acquire(blocking=False):
             raise MotionBusyError("a motion is running; stop it or wait for it to finish")
+        self._policy_last.clear()  # (a motion moves the arms: a policy's next step reads them first)
         self._stop.clear()
         self._stop_reason = None
         with self._lock:
