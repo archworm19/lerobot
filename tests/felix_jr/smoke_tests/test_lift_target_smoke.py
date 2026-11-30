@@ -106,3 +106,7 @@ def test_a_checkpoint_evaluated_with_longer_episodes(tmp_path):
     env.close()
     out = hold_eval(train, "model_0.pt", episode_s=0.5, worlds=4, device="cpu")
     assert out["episode_s"] == 0.5 and out["worlds"] == 4 and "at_target_at_end" in out["all"]
+    assert "pushes" not in out
+    test = {"weight_scale": (1.0, 1.0), "at_s": 0.1, "duration_s": (0.1, 0.1)}
+    out = hold_eval(train, "model_0.pt", episode_s=0.5, worlds=4, device="cpu", push_test=test)
+    assert out["pushes"]["at_s"] == 0.1 and out["pushes"]["started"] >= 0

@@ -426,3 +426,27 @@ held-out pool as it is saved, beside the trainer, and `eval.json`'s `held_out` i
 - **The run** (`cloud/scratch/scripts/teacher_lift_run.sh`): the old teacher (`20261125_154528`, `model_600`) over
   24 s as the baseline, the new one (as it, plus `--lift-target --squeeze`, 1500 iterations), its holds over 12 and 24 s.
 
+### 2026-11-29: pushes on the held object, and the simple reward (built)
+
+- **Why:** a stable grasp from the task rather than from shaping: a grasp that is not firm and centred loses the
+  object to a push, so the gripper's wandering open is punished by drops, not by a load band set by hand. Common in
+  dexterous work (RobustDexGrasp tests with 2.5 N at random points; in-hand fine-tuning with 1-4 pulses of 0.5 N an
+  episode, never observed; random-walk forces); OmniReset itself trains with randomized gains, mass and friction (a
+  stability curriculum) and a simple reward: success, distance to the goal, reach, smoothness, termination.
+- **`pushes.HeldPushes`** (`env_cfg(pushes=PUSHES)`, `train --pushes [--push-weight LO HI]`): an mjlab step event
+  (run after the rewards: it sees the state they scored), writing MuJoCo's `xfrc_applied` on the object (force and
+  torque, world frame, about its centre of mass; sticky until overwritten). Per world: a cooldown (0.5-2 s) that runs
+  only while held, then a push of 0.3-1.0 x the world's object's weight (its own mass: a sized pool's per world), a
+  random direction, at a random point on the cylinder's side (its torque tips it), for 0.1-0.5 s; kept for its
+  duration if held lapses, stopped if a finger leaves; three episodes in four have pushes. Cleared at a reset (mjlab's
+  reset leaves `xfrc_applied` as it was). Its buffers updated in place under `inference_mode(False)` (rsl_rl's
+  rollouts and the evaluation run in inference mode) and with no host sync. Logged each step (`Pushes/started`,
+  `survived_share`, `active_share`). Evaluations and recordings run without pushes unless asked (`make_video_env`'s
+  `pushes`: comparable across runs).
+- **The push test** (`hold_eval --push-test [--push-weight 1.0 --push-at-s 1.0 --push-s 0.3]`): one horizontal push an
+  episode in every world, 1 s into the hold, then held at the end is the share that survived it.
+- **The simple reward** (`env_cfg(rewards="simple")`, `train --rewards simple`): reach, held, to_target (with a lift
+  target), action rate, failed, and the overload (the servo's limit, not shaping); the squeeze's band only if asked.
+- **Next:** B1 = the lift target and squeeze plus pushes; B2 = the lift target, pushes, the simple reward; against the
+  run without pushes (`20261129_182415`): held at the end over 24 s, at the target, the grip's load, the push test.
+

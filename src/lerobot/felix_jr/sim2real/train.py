@@ -253,6 +253,19 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="the grip's load paid in the robot's band while held, past its servo's protection penalized",
     )
+    parser.add_argument(
+        "--pushes",
+        action="store_true",
+        help="random forces on the object while it is held (`pushes.HeldPushes`)",
+    )
+    parser.add_argument(
+        "--push-weight", type=float, nargs=2, default=None, metavar=("LO", "HI"),
+        help="the pushes' size, a share of the object's weight (default `pushes.WEIGHT_SCALE`)",
+    )  # fmt: skip
+    parser.add_argument(
+        "--rewards", choices=("shaped", "simple"), default="shaped",
+        help="every stage paid (shaped) or `mjlab_env.SIMPLE_REWARDS` (simple)",
+    )  # fmt: skip
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--logger", choices=("tensorboard", "wandb"), default="tensorboard")
     parser.add_argument("--log-dir", type=Path, default=None)
@@ -297,6 +310,11 @@ def main(argv: list[str] | None = None) -> None:
             lift_target["up_m"] = (args.lift_up_mm[0] / 1000, args.lift_up_mm[1] / 1000)
         if args.lift_side_mm is not None:
             lift_target["side_m"] = args.lift_side_mm / 1000
+    pushes = None
+    if args.pushes:
+        pushes = dict(me.PUSHES)
+        if args.push_weight is not None:
+            pushes["weight_scale"] = tuple(args.push_weight)
     model = XleRobotModel.load(args.model)
     cfg = me.env_cfg(
         model,
@@ -312,6 +330,8 @@ def main(argv: list[str] | None = None) -> None:
         randomize=True,
         lift_target=lift_target,
         squeeze=args.squeeze,
+        pushes=pushes,
+        rewards=args.rewards,
     )
     cfg.seed = args.seed
     env = me.make_env(cfg, device=device)
@@ -331,6 +351,8 @@ def main(argv: list[str] | None = None) -> None:
         "grasp_point_fit": args.grasp_point_fit,
         "lift_target": lift_target,
         "squeeze": args.squeeze,
+        "pushes": pushes,
+        "rewards": args.rewards,
         "reward_weights": me.REWARD_WEIGHTS,
         "action": {
             "arm_step_deg": task.ARM_STEP_DEG,

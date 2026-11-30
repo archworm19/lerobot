@@ -63,6 +63,11 @@ REWARD_WEIGHTS = {  # (per step; a starting point, to tune from the curves)
 }
 # the lift target's draw about each start's planned grasp (`pool_reset.PoolReset.draw_targets`): the harness's lifts
 LIFT_TARGET = {"up_m": (0.03, 0.08), "side_m": 0.015}
+# pushes on the held object (`pushes.HeldPushes`'s params): its defaults
+PUSHES: dict[str, Any] = {}
+# the simple reward set (`env_cfg(rewards="simple")`): OmniReset's kind, the shaping between reaching and holding
+# dropped (the pools' starts in the jaws and lifted make it unneeded); the overload kept (the servo's limit, not shaping)
+SIMPLE_REWARDS = ("reach", "held", "to_target", "action_rate", "failed", "overload")
 # the start pool's mix (`start_pool`): uniform, as OmniReset samples its resets (no curriculum; 2026-11-21: the first
 # runs' mix, attack 0.2 / at_object 0.5 / in_jaws 0.2 / lifted 0.1, had the easy pools solved in 20 iterations)
 POOL_WEIGHTS = {"attack": 0.25, "at_object": 0.25, "in_jaws": 0.25, "lifted": 0.25}
@@ -270,6 +275,8 @@ def env_cfg(
     lift_target: Mapping[str, Any] | None = None,
     squeeze: bool = False,
     episode_s: float = EPISODE_S,
+    pushes: Mapping[str, Any] | None = None,
+    rewards: str = "shaped",
 ) -> "ManagerBasedRlEnvCfg":
     """The grasp-and-lift environment: `body` on the table at `table_z`, the arm from `start` (the module docstring).
 
@@ -295,6 +302,9 @@ def env_cfg(
     pinch frames: the harness plans it, so not privileged), paid while held by its distance (`mjlab_task.to_target`).
     `squeeze`: the grip's load paid in the robot's band while held, and past its servo's protection penalized
     (`mjlab_task.squeeze`, `overload`). `episode_s`: the episode's length (longer: the holds' test).
+    `pushes` (`pushes.HeldPushes`'s params, e.g. `PUSHES`): random forces on the object while it is held.
+    `rewards`: "shaped" (every stage paid) or "simple" (`SIMPLE_REWARDS`: reaching, holding, the target, the action's
+    rate, failing, the overload; the squeeze's band too if `squeeze`).
     """
     require_package("mjlab", extra="felix_jr_gpu")
     from mjlab.actuator import XmlActuatorCfg
@@ -475,6 +485,14 @@ def env_cfg(
         events.update(look.events())
     if view_noise is not None:  # (after the pool's reset: the dict's order is the order mjlab applies them)
         events["view_noise"] = EventTermCfg(func=ViewNoise, mode="reset", params=dict(view_noise))
+    if pushes is not None:
+        from .pushes import HeldPushes
+
+        events["held_pushes"] = EventTermCfg(
+            func=HeldPushes, mode="step", params={**dict(pushes), "obj": cyl}
+        )
+    if rewards not in ("shaped", "simple"):
+        raise ValueError(f"rewards: shaped or simple, not {rewards!r}")
     extra_rewards: dict[str, RewardTermCfg] = {}
     if lift_target is not None:
         extra_rewards["to_target"] = RewardTermCfg(
@@ -484,7 +502,22 @@ def env_cfg(
         extra_rewards["squeeze"] = RewardTermCfg(
             func=task.squeeze, weight=REWARD_WEIGHTS["squeeze"], params={"obj": cyl}
         )
+    if squeeze or rewards == "simple":
         extra_rewards["overload"] = RewardTermCfg(func=task.overload, weight=REWARD_WEIGHTS["overload"])
+    # (staged, each stage paying more than the one before: `mjlab_task`'s docstring)
+    reward_terms: dict[str, RewardTermCfg] = {
+        "reach": RewardTermCfg(func=task.reach, weight=REWARD_WEIGHTS["reach"], params={"obj": cyl}),
+        "between_jaws": RewardTermCfg(
+            func=task.enclosed, weight=REWARD_WEIGHTS["between_jaws"], params={"obj": cyl}
+        ),
+        "both_fingers": RewardTermCfg(func=task.both_fingers, weight=REWARD_WEIGHTS["both_fingers"]),
+        "rise": RewardTermCfg(func=task.rise, weight=REWARD_WEIGHTS["rise"], params={"obj": cyl}),
+        "held": RewardTermCfg(func=task.held, weight=REWARD_WEIGHTS["held"], params={"obj": cyl}),
+        "action_rate": RewardTermCfg(func=base_mdp.action_rate_l2, weight=REWARD_WEIGHTS["action_rate"]),
+        "swing": RewardTermCfg(func=task.swing, weight=REWARD_WEIGHTS["swing"], params={"obj": cyl}),
+        "failed": RewardTermCfg(func=base_mdp.is_terminated, weight=REWARD_WEIGHTS["failed"]),
+        **extra_rewards,
+    }
     return ManagerBasedRlEnvCfg(
         scene=SceneCfg(
             num_envs=num_envs, env_spacing=0.0, entities=entities, sensors=task.sensors(cyl.contact_match())
@@ -495,18 +528,10 @@ def env_cfg(
         },
         actions={"joint_targets": task.delta_action_cfg(model, arm)},
         events=events,
-        rewards={  # (staged, each stage paying more than the one before: `mjlab_task`'s docstring)
-            "reach": RewardTermCfg(func=task.reach, weight=REWARD_WEIGHTS["reach"], params={"obj": cyl}),
-            "between_jaws": RewardTermCfg(
-                func=task.enclosed, weight=REWARD_WEIGHTS["between_jaws"], params={"obj": cyl}
-            ),
-            "both_fingers": RewardTermCfg(func=task.both_fingers, weight=REWARD_WEIGHTS["both_fingers"]),
-            "rise": RewardTermCfg(func=task.rise, weight=REWARD_WEIGHTS["rise"], params={"obj": cyl}),
-            "held": RewardTermCfg(func=task.held, weight=REWARD_WEIGHTS["held"], params={"obj": cyl}),
-            "action_rate": RewardTermCfg(func=base_mdp.action_rate_l2, weight=REWARD_WEIGHTS["action_rate"]),
-            "swing": RewardTermCfg(func=task.swing, weight=REWARD_WEIGHTS["swing"], params={"obj": cyl}),
-            "failed": RewardTermCfg(func=base_mdp.is_terminated, weight=REWARD_WEIGHTS["failed"]),
-            **extra_rewards,
+        rewards={
+            name: term
+            for name, term in reward_terms.items()
+            if rewards == "shaped" or name in SIMPLE_REWARDS or name == "squeeze"
         },
         terminations={
             "time_out": TerminationTermCfg(func=base_mdp.time_out, time_out=True),

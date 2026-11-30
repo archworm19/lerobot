@@ -14,7 +14,7 @@ on the pod's GPU (EGL); `main` films a checkpoint after the fact.
 import argparse
 import copy
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -209,6 +209,7 @@ def make_video_env(
     appearance: bool | None = None,
     view_noise: Any = None,
     episode_s: float | None = None,
+    pushes: Mapping[str, Any] | None = None,
 ) -> tuple[Any, Any]:
     """An environment as a run's (`settings.json`), every pool equally likely: (the env, its rsl_rl wrapper).
 
@@ -217,7 +218,9 @@ def make_video_env(
     look randomized (`mjlab_env.env_cfg`; default: as the run's settings have it, else not). `view_noise`: the attack
     starts' gripper moved at each reset (`mjlab_env.ViewNoise`'s params; the probe's data). The lift target and the
     squeeze as the run's settings have them (`lift_target`, `squeeze`); `episode_s`: the episodes' length (default the
-    run's, else `mjlab_env.EPISODE_S`; longer: the holds' test).
+    run's, else `mjlab_env.EPISODE_S`; longer: the holds' test). `pushes`: forces on the held object
+    (`pushes.HeldPushes`' params; default none, even for a run trained with them: evaluations comparable across runs;
+    the push test passes its own). The reward set as the run's (`rewards`).
     """
     from mjlab.rl import RslRlVecEnvWrapper
 
@@ -243,6 +246,8 @@ def make_video_env(
         lift_target=settings.get("lift_target"),
         squeeze=bool(settings.get("squeeze", False)),
         episode_s=float(episode_s or settings.get("episode_s") or me.EPISODE_S),
+        pushes=pushes,
+        rewards=str(settings.get("rewards", "shaped")),
     )
     cfg.scene.sensors = (*cfg.scene.sensors, *sensors)
     env = me.make_env(cfg, device=device)
