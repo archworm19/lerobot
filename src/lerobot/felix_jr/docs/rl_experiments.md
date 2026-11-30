@@ -450,3 +450,50 @@ held-out pool as it is saved, beside the trainer, and `eval.json`'s `held_out` i
 - **Next:** B1 = the lift target and squeeze plus pushes; B2 = the lift target, pushes, the simple reward; against the
   run without pushes (`20261129_182415`): held at the end over 24 s, at the target, the grip's load, the push test.
 
+### 2026-11-29/30: the lift target, the squeeze, pushes and the simple reward: results
+
+Runs (RTX 4090, 4096 worlds x 1500 iterations each, `multi2`, as `20261125_154528` plus the changes): **A**
+`20261129_182415` (the lift target and the squeeze), **B1** `20261129_192331/B1` (A plus pushes), **B2**
+`20261129_192331/B2` (the lift target, pushes, the simple reward). Scored on the held-out placements: the watcher (12 s),
+`hold_eval` (24 s, the push test), `grasp_report` (`20261129_212905`: 4096 worlds, pushes 0 / 0.5 / 1 x the weight).
+
+| | old teacher | A | B1 | B2 |
+| --- | --- | --- | --- | --- |
+| held at the end, 12 s (all / up to 50 mm) | ~91 % | 91.1 / 94.6 % | 89.9 / 94.0 % | 88.6 / 92.4 % |
+| at the target at the end, 12 s | | 89.7 % | 89.5 % | 88.4 % |
+| held at the end, 24 s | 86.4 % | 84.7 % | 82.9 % | 80.4 % |
+| under a 1 x weight push (all / up to 50 mm) | | 69 / 75 % | 73 / 79 % | 73 / 79 % |
+| grip load while held, median (sim; the robot's ~ 0.92 x + 4.5) | 7.8 % | 11.4 % | 10.5 % | 12.1 % |
+| held steps past the overload (the robot's 19 %) | 0.5 % | 0.1 % | **6.0 %** | **8.6 %** |
+| attack: depth grasped (median; shallow < 8 / deep >= 16 mm) | | 8.6 mm (44 / 9 %) | 10.4 mm (35 / 18 %) | 8.9 mm (45 / 15 %) |
+
+- **The time an episode takes:** an approach is short, the rest a hold (A, medians): from the attack 0.8 s to both
+  fingers on, 0.2 s more to held, then 11 s held of 12. The students' data (every third step) is ~90 % holds.
+- **The lift target came free:** A holds as the old teacher at 12 s, and nearly every hold ends at the target (within
+  2 cm). **The squeeze put the grip in the band** (median 11.4 %, 0.1 % past the overload), **but the holds decay as
+  before** (24 s: 84.7 %, the old 86.4 %; in the jaws 81 %, lifted 79 %): the load band does not keep the object.
+- **The planned grasp decides the hold** (A, by placement): the object's diameter (49-59 mm: 82 % at 12 s, 75 % at 24 s;
+  26-37 mm: 99 / 94 %) and the planned depth (0-10 mm: 82 / 75 %; 20-31 mm: 97 / 91 %); where on the table and the
+  target's height barely matter. At 24 s, 14 of 146 placements (10 %) carry 44 % of the failures, mostly wide and light.
+- **Shallow plans are not needed:** 80 of the 146 held-out placements have a shallow anchor (<= 10 mm: the bank takes
+  the first grasp that passes in a random order over grasps and depths, depth not preferred); re-planned with deep grasps
+  only (20 mm, or just past the radius), 76 of the 80 have one that passes the filters and holds (the other 4: 32, 53,
+  56, 58 mm). Kept as it is for now (decided 2026-11-30): the policy and its critic should see shallow grasps too.
+- **From the attack the policy grasps shallower than planned** (A: median 4 mm shallower, the plan's depth correlated
+  0.35 with the depth grasped; planned 20-40 mm, grasped 13 mm): it closes early (the shaping pays both fingers on at
+  once). Deep holds better: grasped 0-8 mm 89 %, 8-16 mm 97 %, >= 16 mm 100 % (12 s). (The depth grasped: the object's
+  axis back from the fixed fingertip, read from the pinch frame through a line fitted on the in-jaws starts, which begin
+  at their planned depth: 4.7 mm rms.)
+- **Pushes: a little more robust, a little deeper.** Survival against a push's size is gradual (A: 91 / 90 / 84 / 77 /
+  70 % at 0 / 0.25 / 0.5 / 0.75 / 1 x the weight), and depth decides it (1 x: grasped 0-8 mm 63 %, >= 24 mm 80 %): no
+  physical ceiling at the grip's limit but for wide objects (50-60 mm: 48 % at 1 x). B1 grasps deeper (shallow 44 -> 35
+  %, deep 9 -> 18 %), survives a push better (1 x: 73 against 69 %; deep grasps 91 against 80 %), holds as A at 12 s,
+  a little worse at 24 s. Its training pushes were survived 94 % of the time throughout: too easy to teach much.
+- **The simple reward did not deepen the grasps** (B2: 8.9 mm, as A) and lost some holding (24 s: 80.4 %): the shaping
+  was not what kept them shallow. The shaped reward stays the base.
+- **Pushes taught squeezing past the servo's limit:** 6-9 % of held steps past the overload (A 0.1 %): the -10 penalty
+  loses to what a harder grip buys under pushes. On the robot the protection would trip (over ~20 % for ~2 s).
+- **Next:** the gripper's command capped where the servo holds (the robot: 10 units past contact held 30 s, 15 tripped;
+  `GRIPPER_CAP_UNITS` is 15): overload impossible by construction, the penalty dropped; then the pushes' curriculum
+  (`--push-target-survival 0.75`, half horizontal) on B1's reward; reported with `grasp_report` (all and up to 50 mm).
+
