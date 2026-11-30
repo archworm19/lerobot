@@ -107,3 +107,30 @@ def test_the_simple_reward_set(tmp_path):
         me.env_cfg(model, num_envs=2, start_pool=path, randomize=False, rewards="simple"), "cpu"
     )
     assert set(env.reward_manager.active_terms) == {"reach", "held", "action_rate", "failed", "overload"}
+
+
+def test_the_curriculum_grows_the_pushes_while_they_are_survived(tmp_path, monkeypatch):
+    """Every push survived (held throughout): the scale climbs from 1 toward its upper bound; horizontal_share 1: no
+    vertical force."""
+    env, term, _ = _env(
+        tmp_path, monkeypatch, target_survival=0.5, adapt_rate=0.2, duration_s=(0.05, 0.05), horizontal_share=1.0,
+        weight_scale=(0.001, 0.001),
+    )  # fmt: skip
+    _step(env, 40)
+    assert term.survived > 0 and term.lost == 0
+    assert (
+        float(term.scale) > 1.1 and float(term.survival) > 0.5
+    )  # (8 worlds: the running survival rises slowly)
+    assert (env.sim.data.xfrc_applied[:, term.body, 2] == 0).all()
+
+
+def test_the_curriculum_shrinks_the_pushes_while_they_are_lost(tmp_path, monkeypatch):
+    """Every push lost (a finger off as soon as one starts): the scale falls below 1."""
+    env, term, _ = _env(tmp_path, monkeypatch, target_survival=0.75, adapt_rate=0.2, duration_s=(5.0, 5.0))
+    for _ in range(30):
+        monkeypatch.setattr(task, "both_fingers", lambda env: torch.ones(N))
+        _step(env, 1)
+        monkeypatch.setattr(task, "both_fingers", lambda env: torch.zeros(N))
+        _step(env, 1)
+    assert term.lost > 0 and term.survived == 0
+    assert float(term.scale) < 1.0

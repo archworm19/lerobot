@@ -263,6 +263,16 @@ def main(argv: list[str] | None = None) -> None:
         help="the pushes' size, a share of the object's weight (default `pushes.WEIGHT_SCALE`)",
     )  # fmt: skip
     parser.add_argument(
+        "--push-target-survival", type=float, default=None,
+        help="the pushes' size steered to keep this share survived (`pushes.HeldPushes`' curriculum; e.g. 0.75)",
+    )  # fmt: skip
+    parser.add_argument(
+        "--push-horizontal-share",
+        type=float,
+        default=None,
+        help="this share of pushes horizontal (the hard direction)",
+    )
+    parser.add_argument(
         "--rewards", choices=("shaped", "simple"), default="shaped",
         help="every stage paid (shaped) or `mjlab_env.SIMPLE_REWARDS` (simple)",
     )  # fmt: skip
@@ -315,6 +325,10 @@ def main(argv: list[str] | None = None) -> None:
         pushes = dict(me.PUSHES)
         if args.push_weight is not None:
             pushes["weight_scale"] = tuple(args.push_weight)
+        if args.push_target_survival is not None:
+            pushes["target_survival"] = args.push_target_survival
+        if args.push_horizontal_share is not None:
+            pushes["horizontal_share"] = args.push_horizontal_share
     model = XleRobotModel.load(args.model)
     cfg = me.env_cfg(
         model,

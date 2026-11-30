@@ -6,12 +6,18 @@ object body's force and torque, world frame, about its centre of mass; sticky un
 step's physics. Per world, independent timers:
 
 - **a cooldown** (`cooldown_s`, uniform) that runs down only while the object is held; when it is out, a push starts:
-- **its force:** a random direction (uniform on the sphere; horizontal only with `horizontal`), its size a share of
+- **its force:** a random direction (uniform on the sphere; horizontal in `horizontal_share` of pushes), its size a share of
   the world's object's weight (`weight_scale`, uniform, times `scale`: the curriculum's knob), applied at a random
   point of the cylinder's side (its radius, a height along it): the off-centre point's torque tips as well as pushes;
 - **held for its duration** (`duration_s`, uniform) even if `held` lapses (a push that tilts the bottle past held's
   limit is not let off), stopped early only if a finger leaves the object (dropped: no point pushing it about);
 - then a new cooldown. A share of episodes (`episode_share`, drawn at each reset) has pushes at all; the rest none.
+
+**The curriculum** (`target_survival`, e.g. 0.75): the share of pushes survived, a running mean over the pushes that
+end (each push weighted alike: `SURVIVAL_EMA` a push), steers `scale` each step, multiplied by
+exp(`adapt_rate` x (survival - target)), within `scale_bounds`: pushes grow while most are survived and shrink while
+most are lost, so they stay where there is something to learn (OmniReset's stability curriculum, its schedule ours).
+`horizontal_share`: that share of pushes horizontal (the hard direction; the rest any direction).
 
 Cleared at each world's reset (`reset`: `xfrc_applied` is not reset by mjlab). Counted: pushes started, and of those
 ended, the share still held at their end (survived) against lost (a finger off, or held lapsed by the end): logged each
@@ -38,6 +44,11 @@ WEIGHT_SCALE = (0.3, 1.0)
 DURATION_S = (0.1, 0.5)
 COOLDOWN_S = (0.5, 2.0)
 EPISODE_SHARE = 0.75
+SURVIVAL_EMA = 0.002  # the running survival's weight a push (~500 pushes: about an iteration at 4096 worlds)
+ADAPT_RATE = (
+    0.01  # the scale's log-change a step per unit of survival above the target (~doubles in 15 iterations)
+)
+SCALE_BOUNDS = (0.25, 4.0)
 
 
 def _uniform(lo_hi: Sequence[float], n: int, device: Any) -> torch.Tensor:
@@ -62,12 +73,20 @@ class HeldPushes:
         self.duration_s = tuple(p.get("duration_s", DURATION_S))
         self.cooldown_s = tuple(p.get("cooldown_s", COOLDOWN_S))
         self.episode_share = float(p.get("episode_share", EPISODE_SHARE))
-        self.horizontal = bool(p.get("horizontal", False))
         self.test = bool(p.get("test", False))
         self.at_s = float(p.get("at_s", 1.0))
-        self.scale = float(p.get("scale", 1.0))  # (the curriculum's knob: every push's size times this)
         n, dev = env.num_envs, env.device
         self.device = dev
+        # the curriculum's knob (every push's size times this; a tensor: steered on the device, no host sync)
+        self.scale = torch.tensor(float(p.get("scale", 1.0)), device=dev)
+        target = p.get("target_survival")
+        self.target_survival = None if target is None else float(target)
+        self.adapt_rate = float(p.get("adapt_rate", ADAPT_RATE))
+        self.scale_bounds = tuple(float(v) for v in p.get("scale_bounds", SCALE_BOUNDS))
+        self.survival = torch.tensor(
+            self.target_survival or 1.0, device=dev
+        )  # (the running mean, from the target)
+        self.horizontal_share = 1.0 if p.get("horizontal", False) else float(p.get("horizontal_share", 0.0))
         self.left = torch.zeros(n, device=dev)  # the push's time left (s); 0: none
         self.cool = torch.zeros(n, device=dev)  # the cooldown's time left (s), run down while held
         self.held_s = torch.zeros(n, device=dev)  # the test's: held time so far this episode
@@ -124,8 +143,8 @@ class HeldPushes:
             size = _uniform(self.weight_scale, n, dev)
             duration = _uniform(self.duration_s, n, dev)
         direction = torch.randn(n, 3, device=dev)
-        if self.horizontal or self.test:
-            direction[:, 2] = 0.0
+        flat = torch.rand(n, device=dev) < (1.0 if self.test else self.horizontal_share)
+        direction[:, 2] = torch.where(flat, torch.zeros_like(direction[:, 2]), direction[:, 2])
         direction = torch.nn.functional.normalize(direction, dim=1)
         force = direction * (self.scale * size * mass.float() * GRAVITY)[:, None]
         # a point on the cylinder's side (its frame: z along the axis), its offset from the centre in the world frame
@@ -158,8 +177,17 @@ class HeldPushes:
         left = torch.where(active, self.left - dt, self.left)
         dropped = active & ~touching
         ended = active & (left <= 0) & ~dropped
-        self.survived += (ended & held).sum()
-        self.lost += (ended & ~held).sum() + dropped.sum()
+        kept = (ended & held).sum()
+        gone = (ended & ~held).sum() + dropped.sum()
+        self.survived += kept
+        self.lost += gone
+        if self.target_survival is not None and not self.test:
+            # (the running survival: each ended push weighted `SURVIVAL_EMA`; then the scale steered toward the target)
+            count = (kept + gone).float()
+            weight = 1.0 - (1.0 - SURVIVAL_EMA) ** count
+            self.survival += weight * (kept.float() / count.clamp(min=1.0) - self.survival)
+            step = torch.exp(self.adapt_rate * (self.survival - self.target_survival))
+            self.scale.copy_((self.scale * step).clamp(*self.scale_bounds))
         left = torch.where(dropped, torch.zeros_like(left), left)
         finished = active & (left <= 0)
         idle = left <= 0
@@ -183,6 +211,8 @@ class HeldPushes:
         log["Pushes/started"] = self.started.clone()
         log["Pushes/survived_share"] = self.survived / done.clamp(min=1)
         log["Pushes/active_share"] = (self.left > 0).float().mean()
+        log["Pushes/scale"] = self.scale.clone()
+        log["Pushes/survival_running"] = self.survival.clone()
 
     def stats(self) -> dict[str, float]:
         """Pushes started, survived and lost so far (counts), and the share survived of those ended."""
