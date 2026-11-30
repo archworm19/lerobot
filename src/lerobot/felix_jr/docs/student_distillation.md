@@ -178,6 +178,14 @@ GPU 18 ms but a 72 ms p90), the students trained at 34 ms (29.4 Hz).
   `inputs.npy`, `trial.json`): a real test set to replay any student on offline.
 - **Rehearsed against the fake robot** (`--fake`: no object to place, the calibration's table, its servos' check
   skipped): planning, the attack point, 60 shadow steps at 36 ms a step (the student 22 ms, the socket 1 ms), saved.
+- **Placing:** the object's measurements confirmed first (`--object LABEL DIAMETER_MM HEIGHT_MM`, measured); each
+  spot's outline shown by the head (`place_object`), the object stood on the printed sheet's ticks (`--target
+  sheet`, the default): the head sees the sheet (the trial's truth, `trial.json`'s `sheet_truth`) and the fit is
+  checked against it (more than 4 cm off the sheet's middle, or no sheet seen: placed again, asked).
+- **The students on the dev sessions, the observation fixed** (the closest frames, 8-9 cm: the edge of their range):
+  DAgger 20's cylinder on the right bottle across the frame, too near in depth (38-60 mm off; the 3-round clone
+  65-85 mm); over all the sessions' frames 50 / 56 mm (sheet / board; twins 38 / 48), the real look moving its action
+  5-7 x the looks' own spread. Not their range: the robot's runs record frames where they act.
 - Known gaps: the robot acts on a frame ~1 step old (the inference's time; the simulator's none), the camera's own
   latency on top; the arm's loads uncalibrated (left at 0); the velocities from differences of readings.
 

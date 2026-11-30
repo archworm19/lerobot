@@ -415,6 +415,17 @@ def main(argv: Sequence[str] | None = None) -> None:
     folder = SESSIONS / args.name
     folder.mkdir(parents=True, exist_ok=True)
     mode = args.mode
+    on = (
+        "on the sheet printed for it (`target_sheet`), on its ticks"
+        if args.target == "sheet"
+        else "on the table"
+    )
+    answer = input(
+        f"the object: {item.label}, {1000 * item.diameter:.0f} mm across, {1000 * item.height:.0f} mm tall (measured), "
+        f"{on}. Right? [y/N] "
+    )
+    if not answer.strip().lower().startswith("y"):
+        raise SystemExit("stopped: --object LABEL DIAMETER_MM HEIGHT_MM (measured), --target")
     if mode == "drive":
         answer = input(
             f"the student DRIVES the right arm from each attack point ({args.steps} steps). Ready? [y/N] "
@@ -454,41 +465,52 @@ def main(argv: Sequence[str] | None = None) -> None:
         for k, xy in enumerate(spots, start=1):
             print(f"\n=== spot {k} of {len(spots)}: ({xy[0]:+.3f}, {xy[1]:+.3f}) ===")
             what = "the sheet's ticks" if args.target == "sheet" else "the outline"
-            capture = (
-                h.call(
-                    "capture"
-                )  # (the fake robot: nothing to place; `place_object`'s live view waits for a key)
-                if args.fake
-                else h.call("place_object", xy[0], xy[1], item.diameter, item.height, f"spot {k}: {what}")
-            )
+            while True:  # (placed, seen, fitted; again if the head's fit is off the sheet's middle)
+                # (the fake robot: nothing to place; `place_object`'s live view waits for a key)
+                capture = (
+                    h.call("capture")
+                    if args.fake
+                    else h.call("place_object", xy[0], xy[1], item.diameter, item.height, f"spot {k}: {what}")
+                )
+                if capture is None:
+                    break
+                truth = None
+                if args.target == "sheet":
+                    sc = capture.scene
+                    k_head = np.array([[sc.fx, 0.0, sc.ppx], [0.0, sc.fy, sc.ppy], [0.0, 0.0, 1.0]])
+                    seen = target_sheet.detect_target("sheet", sc.color, k_head, scale=args.sheet_scale)
+                    truth = None if seen is None else capture.x_root_camera @ seen.camera_from_sheet
+                if args.assume_estimate:
+                    target = Object(
+                        item.label,
+                        {"body": Cylinder.upright(np.array([*xy, table_z]), item.height, item.diameter / 2)},
+                    )
+                    target = h.ws[h.ws.add(target, "assumed", parents=(h.ws.require_id(capture),))]
+                else:
+                    view = h.call("full_view", capture)
+                    marks = fit_marks(view, xy, item.diameter / 2, item.height, table_z)
+                    target = h.call("fit_cylinder", view, marks, "up", item.label, item.diameter / 2)
+                cyl = target.part()
+                if args.fake or args.target != "sheet":
+                    break
+                problem = (
+                    "the head does not see the sheet (two markers at least)"
+                    if truth is None
+                    else misplaced(cyl.bottom_root[0], truth, what)
+                )
+                if problem is None:
+                    break
+                print(f"  {problem}")
+                if input("  place it again? [Y/n] ").strip().lower().startswith("n"):
+                    break
             if capture is None:
                 break
-            truth = None
-            if args.target == "sheet":
-                s = capture.scene
-                k_head = np.array([[s.fx, 0.0, s.ppx], [0.0, s.fy, s.ppy], [0.0, 0.0, 1.0]])
-                seen = target_sheet.detect_target("sheet", s.color, k_head, scale=args.sheet_scale)
-                truth = None if seen is None else capture.x_root_camera @ seen.camera_from_sheet
-            if args.assume_estimate:
-                target = Object(
-                    item.label,
-                    {"body": Cylinder.upright(np.array([*xy, table_z]), item.height, item.diameter / 2)},
-                )
-                target = h.ws[h.ws.add(target, "assumed", parents=(h.ws.require_id(capture),))]
-            else:
-                view = h.call("full_view", capture)
-                marks = fit_marks(view, xy, item.diameter / 2, item.height, table_z)
-                target = h.call("fit_cylinder", view, marks, "up", item.label, item.diameter / 2)
-            cyl = target.part()
             fit = (
                 np.asarray(cyl.bottom_root[0]),
                 np.asarray(cyl.axis_root[0]),
                 float(cyl.radius[0]),
                 float(cyl.height[0]),
             )
-            problem = misplaced(cyl.bottom_root[0], truth, what) if truth is not None else None
-            if problem is not None:
-                print(f"  {problem}")
             print("  planning (grasp_candidates: ~1-2 min) ...", flush=True)
             candidates = h.call("grasp_candidates", target, capture, arms=(ARM,), where=SIDE_GRASPS, n=10)
             best = camera_above(h.model, candidates.candidates) if candidates.candidates else None
