@@ -31,7 +31,10 @@ def test_the_report():
     diameter = np.array([30, 30, 30, 30, 55, 55, 30, 30]) / 2000
     pool = SimpleNamespace(anchor=np.arange(8), pool=np.array(kinds))
     anchors = [
-        {"anchor": {"depth": d / 1000, "params": {"psi": 30.0}}, "placement": {"radius": r}}
+        {
+            "anchor": {"depth": d / 1000, "params": {"psi": 30.0}},
+            "placement": {"radius": r, "height": 0.1, "mass_kg": 0.06},
+        }
         for d, r in zip(planned, diameter, strict=True)
     ]
     grasped = np.array(
@@ -51,3 +54,4 @@ def test_the_report():
     small = r["up_to_50_mm"]
     assert small["held"]["n"] == 6 and small["attack_depth"]["n"] == 2  # (the 55 mm ones left out)
     assert r["all"]["pushes"]["1"]["held"]["held"] == pytest.approx(4 / 8)
+    assert r["all"]["by_height"]["80-120"]["n"] == 8 and r["all"]["by_mass"]["50-80"]["n"] == 8

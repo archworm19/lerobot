@@ -493,6 +493,30 @@ Runs (RTX 4090, 4096 worlds x 1500 iterations each, `multi2`, as `20261125_15452
   was not what kept them shallow. The shaped reward stays the base.
 - **Pushes taught squeezing past the servo's limit:** 6-9 % of held steps past the overload (A 0.1 %): the -10 penalty
   loses to what a harder grip buys under pushes. On the robot the protection would trip (over ~20 % for ~2 s).
+- **By the object's size** (held at the end, 12 s / 24 s; each run's own episodes, 4096 held out; n a bin, A's):
+
+  | | A | B1 | B2 | n |
+  | --- | --- | --- | --- | --- |
+  | diameter 15-25 mm | 93 / 88 % | 92 / 87 % | 90 / 87 % | 983 |
+  | 25-35 mm | 99 / 95 % | 98 / 94 % | 97 / 94 % | 856 |
+  | 35-45 mm | 92 / 85 % | 94 / 88 % | 89 / 84 % | 736 |
+  | 45-52 mm | 91 / 85 % | 92 / 82 % | 91 / 79 % | 917 |
+  | 52-60 mm | 76 / 69 % | 70 / 53 % | 65 / 59 % | 604 |
+  | height 40-80 mm | 92 / 86 % | 92 / 84 % | 88 / 82 % | 1114 |
+  | 80-120 mm | 90 / 86 % | 91 / 83 % | 90 / 84 % | 716 |
+  | 120-160 mm | 91 / 87 % | 89 / 84 % | 89 / 82 % | 1097 |
+  | 160-200 mm | 91 / 84 % | 89 / 81 % | 86 / 80 % | 1169 |
+  | mass 20-50 g | 89 / 83 % | 86 / 75 % | 83 / 74 % | 1006 |
+  | 50-80 g | 87 / 78 % | 86 / 77 % | 84 / 76 % | 892 |
+  | 80-110 g | 94 / 92 % | 95 / 90 % | 92 / 88 % | 1364 |
+  | 110-150 g | 94 / 87 % | 93 / 88 % | 92 / 88 % | 834 |
+
+  The diameter is the size that matters: 25-35 mm the best (99 % at 12 s), falling off either side and sharply past
+  52 mm (near the jaws' full opening), where pushes made it worse (24 s: A 69 %, B1 53 %, B2 59 %). The height barely
+  matters but for the tall and thin (A at 24 s, 160-200 mm tall and 15-25 mm wide: 77 %; tipping). **Light objects hold
+  worse than heavy ones** (20-80 g 78-89 %, 80-150 g 87-94 %; with pushes worse still), the mass drawn independently
+  of the size in the bank: not the wide ones in disguise; why (the fingers' closing or the arm's moves knocking them,
+  a guess) not yet looked at: the next breakdown, why the holds break, by mass.
 - **Next:** the gripper's command capped where the servo holds (the robot: 10 units past contact held 30 s, 15 tripped;
   `GRIPPER_CAP_UNITS` is 15): overload impossible by construction, the penalty dropped; then the pushes' curriculum
   (`--push-target-survival 0.75`, half horizontal) on B1's reward; reported with `grasp_report` (all and up to 50 mm).

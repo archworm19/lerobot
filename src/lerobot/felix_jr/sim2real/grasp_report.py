@@ -12,7 +12,8 @@ depth grasped (the object's axis back from the fixed fingertip, along the finger
 a line fitted on the in-jaws starts, which begin at their planned depth (`bank`'s `depth`). Printed, for all objects and
 for those up to `--max-diameter-mm` (the claw's range: wider ones hold poorly whatever the policy):
 
-- held at the end by start pool, the object's diameter, the planned grasp's depth and angle from horizontal;
+- held at the end by start pool, the object's diameter, height and mass, the planned grasp's depth and angle from
+  horizontal;
 - from attack and at-object starts: the depth grasped against the plan (median, the shift, their correlation) and held
   at the end by the depth grasped (does the policy go deep, and does deep hold);
 - with pushes: held at the end by push size, by diameter and by the depth grasped.
@@ -32,7 +33,9 @@ import numpy as np
 from .start_pool import POOLS
 
 DEPTH_BINS_MM = (0, 8, 16, 24, 60)
-DIAMETER_BINS_MM = (16, 30, 40, 50, 60)
+DIAMETER_BINS_MM = (15, 25, 35, 45, 52, 60)
+HEIGHT_BINS_MM = (40, 80, 120, 160, 200)
+MASS_BINS_G = (20, 50, 80, 110, 150)
 
 
 def run_episodes(
@@ -138,6 +141,8 @@ def report(
             "planned": 1000 * np.array([x["anchor"]["depth"] for x in a]),
             "psi": np.array([x["anchor"]["params"]["psi"] for x in a]),
             "diameter": 2000 * np.array([x["placement"]["radius"] for x in a]),
+            "height": 1000 * np.array([x["placement"]["height"] for x in a]),
+            "mass": 1000 * np.array([x["placement"]["mass_kg"] for x in a]),
         }
 
     info = of(rows)
@@ -150,6 +155,8 @@ def report(
             "held": _rate(ok, keep),
             "by_pool": {p: _rate(ok, keep & (info["kind"] == p)) for p in POOLS},
             "by_diameter": _bins(info["diameter"], DIAMETER_BINS_MM, ok, keep),
+            "by_height": _bins(info["height"], HEIGHT_BINS_MM, ok, keep),
+            "by_mass": _bins(info["mass"], MASS_BINS_G, ok, keep),
             "by_planned_depth": _bins(info["planned"], (0, 10.5, 20.5, 40), ok, keep),
             "by_angle": {f"{a:g}": _rate(ok, keep & (info["psi"] == a)) for a in np.unique(info["psi"])},
         }
@@ -198,7 +205,7 @@ def print_report(r: dict[str, Any]) -> None:
         if label == "depth_fit":
             continue
         print(f"\n== {label}: held at the end {s['held']['held']:.1%} ({s['held']['n']})")
-        for key in ("by_pool", "by_diameter", "by_planned_depth", "by_angle"):
+        for key in ("by_pool", "by_diameter", "by_height", "by_mass", "by_planned_depth", "by_angle"):
             print(f"  {key:18s} {row(s[key])}")
         for kind in ("attack", "at_object"):
             d = s.get(f"{kind}_depth")
