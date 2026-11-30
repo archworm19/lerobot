@@ -44,4 +44,9 @@ def test_the_twins_are_rendered_at_the_frames_joints():
     assert rgb.shape == (4, 168, 224, 3) and rgb.std() > 5  # (a picture, not a blank)
     # (the actor's observation: the robot still at the frame's joints, each look's the same but for its noise)
     assert obs.shape[0] == 4 and np.isfinite(obs).all() and np.allclose(obs[0, :5], obs[1, :5], atol=0.01)
+    # (the frame's pose, not the reset's: the joints relative to the simulator's rest pose, as the actor sees them)
+    from lerobot.felix_jr.sim2real.robot_student import Observer
+
+    expected = Observer(model)(dict(POSE), {}, 0.0)[:5]
+    assert np.allclose(obs[0, :5], expected, atol=0.005)
     assert miss < 1e-4  # (the simulator's pinch frame at the frame's joints: the same model)

@@ -152,6 +152,35 @@ action 5-8x more than the twins' looks did (DAgger 20: 1.3-1.8 against 0.24-0.27
 Needed: a real session at the policy's distances (from the attack pose in, 1-10 cm), the same two measures (the
 auxiliary cylinder against the truth, real and twin; the action real against twin).
 
+**Caveat to the real-session check above (found 2026-11-30):** `probe_twin` saved each twin's observation with mjlab's
+`observation_manager.compute()`, which returns the observation cached at the reset unless asked to update
+(`update_history=True`): the students were given the reset pose's joints, not each frame's, for the real frames and
+their twins alike. The comparison was consistent with itself, not representative; fixed (and checked against
+`robot_student.Observer`, built apart: the same columns for the same pose).
+
+**On the robot (built 2026-11-30):** the policy runs on the Mac. The Raspberry Pi (`infer_bench`: DINOv2-S and the
+image student, a frame) takes 261 ms a step on its CPU (3.8 Hz; int8 358 ms), the Mac 22 ms (CPU, 4 threads; the
+GPU 18 ms but a 72 ms p90), the students trained at 34 ms (29.4 Hz).
+- **The server's `policy_step`** (`server/motion.py`, `MotionController.policy_step`): one request a step: the goals
+  written to the arm's six servos together and the joints read (positions, loads; past the gripper's overload flag,
+  which then opens it 5 units), with the wrist camera's newest frame (JPEG) and its time. Each goal kept within 5 deg
+  (an arm joint) or 10 units (the gripper: where its servo holds a grip) of the last reading; not while a motion runs;
+  between steps the servos hold the last goals.
+- **The runner** (`sim2real/robot_student.py`): the harness to the attack point as for a pick (`place_object`, the
+  head's fit, a side grasp with the wrist camera above the jaws, `execute(hold=True)`), then the student each step as
+  in the simulator: the 28 columns (`Observer`: the joints relative to the simulator's rest pose, its order and units;
+  the fingers' give 0, no sensor; velocities from the readings; the gripper's load through the grip trials' fit, the
+  arm's 0 by default; the last action), the head's fit as the prior carried with the jaws once the gripper stalls on
+  the object (`Prior`, `stalled`), the frame undistorted and resized (`FramePrep`), the delta targets as the
+  simulator's action term (`Targets`). `--mode shadow` first: the arm follows the plan (attack to grasp, the jaws
+  closed to a stall, the lift), the student runs and is recorded; `--mode drive`: its targets sent. Stopped by the
+  steps, the pinch point within 1 cm of the table, an overload, Ctrl+C. Every step recorded (`steps.npz`, `frames/`,
+  `inputs.npy`, `trial.json`): a real test set to replay any student on offline.
+- **Rehearsed against the fake robot** (`--fake`: no object to place, the calibration's table, its servos' check
+  skipped): planning, the attack point, 60 shadow steps at 36 ms a step (the student 22 ms, the socket 1 ms), saved.
+- Known gaps: the robot acts on a frame ~1 step old (the inference's time; the simulator's none), the camera's own
+  latency on top; the arm's loads uncalibrated (left at 0); the velocities from differences of readings.
+
 **Two students, in order (decided 2026-11-28):** first the teacher's own actor with its object columns (14 of its 42
 inputs: `object_in_root`, `object_in_pinch`, `object_size`) filled from the probe's estimate, started from the teacher's
 weights: cheap, interpretable (perception and action apart), the machinery's check. Then, the one expected to be better
