@@ -477,14 +477,16 @@ class JointProblem:
         theta0: np.ndarray | None = None,
         max_nfev: int = MAX_NFEV,
         boards0: Mapping[str, np.ndarray] | None = None,
+        x0: np.ndarray | None = None,
     ) -> JointFit:
         """Solve in `max_nfev` steps at most, from the model's estimates (or `theta0`).
 
         The boards start at their first sightings' poses (or `boards0`'s). `fit_staged` finds a start near the
-        answer first.
+        answer first. `x0`: the whole start (an earlier fit's `JointFit.x` of this problem, with its `theta0`): the
+        openings and the joints' errors too, which `start` sets to 0.
         """
         require_package("scipy", extra="felix_jr")
-        x0 = self.start(theta0, boards0)
+        x0 = self.start(theta0, boards0) if x0 is None else np.asarray(x0, dtype=np.float64)
         scale = np.ones(self.size) * 0.01
         scale[self.slices["theta"]] = self.sigma[self.free]
         scale[self.slices["thickness"]] = THICKNESS_SIGMA_M
@@ -605,8 +607,8 @@ def fit_staged(problem: "JointProblem", max_nfev: int = MAX_NFEV) -> JointFit:
         starts.append((held.theta, held.boards))
     trials = [problem.fit(theta0, min(STAGED_TRIAL_NFEV, max_nfev), boards0) for theta0, boards0 in starts]
     best = min(trials, key=lambda t: t.cost)
-    if best.nfev >= min(STAGED_TRIAL_NFEV, max_nfev):  # not converged within its trial: on to the end
-        best = problem.fit(best.theta, max_nfev, best.boards)
+    if best.nfev >= min(STAGED_TRIAL_NFEV, max_nfev):  # not converged within its trial: on to the end, from where
+        best = problem.fit(best.theta, max_nfev, best.boards, x0=best.x)  # it is (its openings and joints' errors too)
     if not fit_failed(best) or not problem.arms:
         return best
     retries = [best]
